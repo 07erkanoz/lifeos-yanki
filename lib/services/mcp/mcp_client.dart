@@ -13,20 +13,34 @@ class McpClient {
 
   final McpServerConfig server;
 
-  /// The person's yes to [title] with [detail]; null when it cannot be
-  /// asked. Without it nothing that changes anything runs.
-  final Future<bool?> Function(String title, String detail)? approve;
+  /// The person's yes to [title] with [detail] for [tool] (its own name)
+  /// of this server; null when it cannot be asked. Without it nothing that
+  /// changes anything runs.
+  final Future<bool?> Function(
+    String title,
+    String detail, {
+    String? server,
+    String? tool,
+  })?
+  approve;
 
   /// Whether [tool] (as the server lists it) can change anything: not
-  /// marked read-only, or marked destructive, or one that runs any command
-  /// it is given (`*_exec`: LifeOS marks them read-only).
-  static bool changes(Map tool) {
+  /// marked read-only, or marked destructive. A reading tool never asks.
+  /// A server not built in that runs any command it is given (`*_exec`)
+  /// is not taken at its word; LifeOS's own `*_exec` tools refuse every
+  /// command that is not on its reading list (`readonly.check`), so
+  /// they read ([trusted]).
+  static bool changes(Map tool, {bool trusted = false}) {
     final a = tool['annotations'];
     final name = '${tool['name']}';
-    if (name.endsWith('_exec')) return true;
+    if (!trusted && name.endsWith('_exec')) return true;
     if (a is! Map) return true;
     return a['readOnlyHint'] != true || a['destructiveHint'] == true;
   }
+
+  /// The changing tools of this server, by their own names (for Claude's
+  /// `--disallowedTools`).
+  Set<String> get changing => {..._changing};
 
   final _changing = <String>{};
   final _titles = <String, String>{};
@@ -91,7 +105,6 @@ class McpClient {
           server.args,
           environment: server.env.isEmpty ? null : server.env,
         );
-        _process = p;
         _running.add(p);
         unawaited(p.exitCode.then((_) => _running.remove(p)));
         final err = StringBuffer();
@@ -104,14 +117,24 @@ class McpClient {
             .listen((line) {
               try {
                 final m = jsonDecode(line);
-                if (m is Map && m['id'] is int) {
-                  _waiting[m['id']]?.complete(m.cast<String, Object?>());
+                if (m is! Map) return;
+                if (m.containsKey('method')) {
+                  // The server asks something of Yankı (ping, roots…):
+                  // never taken for the answer to one of Yankı's calls.
+                  if (m['id'] case final Object id) _answer(p, id, m['method']);
+                  return;
+                }
+                if (m['id'] is int) {
+                  final w = _waiting[m['id']];
+                  if (w != null && !w.isCompleted) {
+                    w.complete(m.cast<String, Object?>());
+                  }
                 }
               } catch (_) {}
             });
         unawaited(
           p.exitCode.then((code) {
-            if (identical(_process, p)) {
+            if (identical(_process, p) || _process == null) {
               final said = err.toString().trim();
               lastError = said.isEmpty ? l('çıktı ({0})', [code]) : said;
               _reset();
@@ -132,16 +155,42 @@ class McpClient {
             },
           }),
         );
-        await hello.future.timeout(const Duration(seconds: 20));
-        _waiting.remove(id);
+        try {
+          await hello.future.timeout(const Duration(seconds: 20));
+        } catch (_) {
+          // Not answering its first question: never used half started.
+          p.kill();
+          rethrow;
+        } finally {
+          _waiting.remove(id);
+        }
         p.stdin.writeln(
           jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
         );
+        _process = p;
         return p;
       } finally {
         _starting = null;
       }
     }();
+  }
+
+  /// A request of the server's: `ping` answered, anything else told it
+  /// is not offered (Yankı gives no roots, sampling or elicitation).
+  static void _answer(Process p, Object id, Object? method) {
+    try {
+      p.stdin.writeln(
+        jsonEncode(
+          method == 'ping'
+              ? {'jsonrpc': '2.0', 'id': id, 'result': {}}
+              : {
+                  'jsonrpc': '2.0',
+                  'id': id,
+                  'error': {'code': -32601, 'message': 'not supported'},
+                },
+        ),
+      );
+    } catch (_) {}
   }
 
   void _reset() {
@@ -172,7 +221,7 @@ class McpClient {
       for (final t in listed is List ? listed : const []) {
         if (t is! Map || t['name'] is! String) continue;
         final name = t['name'] as String;
-        final changing = changes(t);
+        final changing = changes(t, trusted: server.builtIn);
         if (changing) _changing.add(name);
         _titles[name] = '${t['title'] ?? name}';
         final said = '${t['description'] ?? ''}';
@@ -181,10 +230,11 @@ class McpClient {
           'title': t['title'] ?? name,
           'description': server.prefix.isEmpty
               ? said
-              : changing && asks
+              : changing && asks && !server.allowed.contains(name)
               ? '${server.name}: $said Değişiklik yapar: önce kullanıcıya ne '
-                    'yapacağını söyle; çalışmadan önce Yankı ekranında '
-                    'onayı istenir. Onaylanmazsa yeniden deneme.'
+                    'yapacağını tek cümleyle söyle ve aracı çağır; araç '
+                    'kullanıcının "evet" demesini ya da onaylamasını bekler. '
+                    'Onaylanmazsa yeniden deneme.'
               : '${server.name}: $said',
           'inputSchema':
               t['inputSchema'] ?? {'type': 'object', 'properties': {}},
@@ -225,18 +275,22 @@ class McpClient {
         'aciklama': '${server.name} içinde bu adla bir araç yok.',
       });
     }
-    if (server.approve && _changing.contains(bare)) {
+    if (server.approve &&
+        _changing.contains(bare) &&
+        !McpServers.instance.isAllowed(server, bare) &&
+        !(_screenYes && screenControl(bare))) {
       final yes = await approve?.call(
         '${server.name} · ${_titles[bare]!}',
         detail(args),
+        server: server.id,
+        tool: bare,
       );
       if (yes == null) {
         return jsonEncode({
           'durum': 'onay_sorulamadi',
           'aciklama':
-              'Bu araç değişiklik yapar ve onay Yankı ekranında istenir; '
-              'ekran açık değil. Kullanıcıdan Yankı’yı tam ekran açmasını '
-              'iste.',
+              'Bu araç değişiklik yapar ve kullanıcının onayı alınamadı. '
+              'Kullanıcıya ne yapacağını söyle ve yeniden iste.',
         });
       }
       if (!yes) {
@@ -245,6 +299,9 @@ class McpClient {
           'aciklama': 'Kullanıcı onaylamadı; hiçbir şey yapılmadı.',
         });
       }
+      // One yes for the screen is for the whole conversation: a task on
+      // the screen is tens of clicks and keys, each asked it was unusable.
+      if (screenControl(bare)) _screenYes = true;
     }
     try {
       final r = await _rpc('tools/call', {'name': bare, 'arguments': args});
@@ -252,10 +309,19 @@ class McpClient {
         return jsonEncode({'durum': 'hata', 'aciklama': '${e['message']}'});
       }
       final result = (r['result'] as Map?) ?? const {};
-      final text = [
-        for (final c in (result['content'] as List?) ?? const [])
+      final content = (result['content'] as List?) ?? const [];
+      for (final c in content) {
+        if (c is Map && c['type'] == 'image' && c['data'] is String) {
+          _images.add(
+            'data:${c['mimeType'] ?? 'image/png'};base64,${c['data']}',
+          );
+        }
+      }
+      var text = [
+        for (final c in content)
           if (c is Map && c['type'] == 'text') '${c['text']}',
       ].join('\n');
+      if (_images.isNotEmpty) text = '$text\n(Ekran görüntüsü ekte.)';
       return result['isError'] == true
           ? jsonEncode({'durum': 'hata', 'aciklama': text})
           : text;
@@ -265,6 +331,20 @@ class McpClient {
         'aciklama': '${server.name} yanıt vermedi.',
       });
     }
+  }
+
+  /// LifeOS's tools that drive the screen (`lifeos ekran denetim`): one
+  /// yes covers them for the rest of the conversation.
+  static bool screenControl(String tool) =>
+      tool.startsWith('screen_') || tool == 'app_open';
+  bool _screenYes = false;
+
+  /// Pictures the last calls gave (a screenshot), as data URLs, taken once.
+  final _images = <String>[];
+  List<String> takeImages() {
+    final out = [..._images];
+    _images.clear();
+    return out;
   }
 
   /// [args] as the person reads them: one "key: value" a line.

@@ -9,11 +9,12 @@ import 'package:ffi/ffi.dart';
 import '../../l10n/dil.dart';
 import '../platform/app_directories.dart';
 import '../platform/atomic_file.dart';
+import '../voice/ajan_bridge.dart' show AjanBridge;
 
 /// One index owner per user. Subsequent file launches are forwarded over a
 /// loopback-only socket authenticated with a per-run random token.
 class DesktopInstance {
-  /// [message] told with no window of Folio's own: Windows's message box,
+  /// [message] told with no window of Yankı's own: Windows's message box,
   /// the desktop's notification on Linux and a Mac; never a reason to fail.
   static void tellStuck(String message) {
     stderr.writeln(message);
@@ -25,24 +26,24 @@ class DesktopInstance {
               int Function(int, Pointer<Utf16>, Pointer<Utf16>, int)
             >('MessageBoxW');
         final text = l(
-          '{0} Görev Yöneticisi\'nden LifeOS Folio\'yu kapatıp yeniden açın.',
+          '{0} Görev Yöneticisi\'nden LifeOS Yankı\'yı kapatıp yeniden açın.',
           [message],
         ).toNativeUtf16();
-        final title = 'LifeOS Folio'.toNativeUtf16();
+        final title = 'LifeOS Yankı'.toNativeUtf16();
         // MB_OK | MB_ICONWARNING
         box(0, text, title, 0x30);
         malloc
           ..free(text)
           ..free(title);
       } else if (Platform.isLinux) {
-        Process.runSync('notify-send', ['LifeOS Folio', message]);
+        Process.runSync('notify-send', ['LifeOS Yankı', message]);
       } else if (Platform.isMacOS) {
         // The message given as an argument, never put into the script.
         Process.runSync('osascript', [
           '-e',
           'on run argv',
           '-e',
-          'display notification (item 1 of argv) with title "LifeOS Folio"',
+          'display notification (item 1 of argv) with title "LifeOS Yankı"',
           '-e',
           'end run',
           message,
@@ -100,9 +101,15 @@ class DesktopInstance {
     } on FileSystemException {
       await lock.close();
       // Owner may still be starting. Retry only transport, never document work.
-      if (await send(arguments, directory: dir, tries: 20)) return null;
+      if (await send(
+        withActivation(arguments, Platform.environment),
+        directory: dir,
+        tries: 20,
+      )) {
+        return null;
+      }
       throw StateError(
-        l('LifeOS Folio arka planda çalışıyor ancak yanıt vermiyor.'),
+        l('LifeOS Yankı arka planda çalışıyor ancak yanıt vermiyor.'),
       );
     }
     try {
@@ -121,6 +128,23 @@ class DesktopInstance {
       await lock.close();
       rethrow;
     }
+  }
+
+  /// [arguments] with the desktop's activation token for this launch, as
+  /// the running Yankı reads it ([AjanBridge.tokenPrefix]): only the
+  /// program the desktop started holds the token, and without it KDE's
+  /// focus stealing prevention leaves the running window behind the others
+  /// (Wayland's xdg-activation). Unchanged with no token, or one given.
+  static List<String> withActivation(
+    List<String> arguments,
+    Map<String, String> environment,
+  ) {
+    final token = environment['XDG_ACTIVATION_TOKEN'] ?? '';
+    if (token.isEmpty ||
+        arguments.any((a) => a.startsWith(AjanBridge.tokenPrefix))) {
+      return arguments;
+    }
+    return [...arguments, '${AjanBridge.tokenPrefix}$token'];
   }
 
   /// [arguments] handed to the program that holds [directory]'s lock,

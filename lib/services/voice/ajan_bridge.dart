@@ -27,6 +27,10 @@ abstract final class AjanBridge {
   /// Yankı ends.
   static const quit = '--kapan';
 
+  /// The settings in a window of their own (the tray's Ayarlar, the menu's
+  /// "LifeOS Yankı Ayarları").
+  static const settingsWindow = '--ayarlar';
+
   /// Yankı's own folder: its lock and what it says of itself.
   static Future<Directory> folder() async {
     final dir = Directory(p.join((await supportDirectory()).path, 'yanki'));

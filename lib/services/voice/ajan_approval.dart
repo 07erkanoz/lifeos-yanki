@@ -1,21 +1,41 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-/// Something Folio Ajan is about to change, put before the lawyer.
+import '../../l10n/dil.dart';
+import '../mcp/mcp_servers.dart';
+
+/// Something Yankı is about to change, put before the person.
 class AjanApprovalAsk {
-  AjanApprovalAsk(this.title, this.detail);
+  AjanApprovalAsk(this.title, this.detail, {this.server, this.tool});
 
   final String title;
 
   /// What exactly is done: the tool's arguments, one per line.
   final String detail;
+
+  /// The MCP server and the tool (its own name) asked about, for "hep izin
+  /// ver"; null for a tool that is no server's.
+  final String? server, tool;
   final _done = Completer<bool>();
+
+  bool get canAllowAlways => server != null && tool != null;
 }
 
-/// The lawyer's yes, on Folio Ajan's screen, before a tool that changes
-/// something runs (LifeOS's tools, 23 Kasım 2026): what the voice heard is
-/// not enough, the lawyer presses Onayla.
+/// The person's yes before a tool that changes something runs. Reading
+/// tools never come here (19.12.2026: "okuma uçları asla onay
+/// zorlamamalı").
+///
+/// The yes is said or pressed, wherever Yankı is:
+/// - said: "evet", "onayla", "tamam" in the person's own words as the
+///   voice service heard them ([heard], from the conversation's input
+///   transcript, never from what the model says, so a page or a tool's
+///   answer cannot approve itself);
+/// - pressed: on the full screen, on the orb, or on a desktop
+///   notification when no window is open;
+/// - "hep izin ver": the tool runs without asking from then on
+///   ([McpServers.setAllowed]; taken back in Settings › MCP sunucuları).
 class AjanApprovals extends ChangeNotifier {
   AjanApprovals._();
   static final instance = AjanApprovals._();
@@ -23,17 +43,28 @@ class AjanApprovals extends ChangeNotifier {
   /// How long an unanswered ask waits before it counts as no.
   static const wait = Duration(minutes: 2);
 
-  /// Folio Ajan's screens on, where the ask is shown.
+  /// Yankı's windows shown (full screen or orb), where the ask is shown;
+  /// with none, a desktop notification asks.
   int shown = 0;
   AjanApprovalAsk? asking;
 
-  /// The lawyer's answer; null when no Folio Ajan screen can show it.
-  Future<bool?> request(String title, String detail) async {
-    if (shown == 0) return null;
+  /// The person's answer (false when it is not given in [wait]).
+  Future<bool?> request(
+    String title,
+    String detail, {
+    String? server,
+    String? tool,
+  }) async {
     final open = asking;
     if (open != null && !open._done.isCompleted) open._done.complete(false);
-    final ask = asking = AjanApprovalAsk(title, detail);
+    final ask = asking = AjanApprovalAsk(
+      title,
+      detail,
+      server: server,
+      tool: tool,
+    );
     notifyListeners();
+    if (shown == 0) unawaited(_notify(ask));
     try {
       return await ask._done.future.timeout(wait, onTimeout: () => false);
     } finally {
@@ -47,11 +78,98 @@ class AjanApprovals extends ChangeNotifier {
   void approve() => _end(true);
   void cancel() => _end(false);
 
+  /// Yes, and never ask about this tool again.
+  Future<void> allowAlways() async {
+    final ask = asking;
+    if (ask == null) return;
+    if (ask.canAllowAlways) {
+      await McpServers.instance.setAllowed(ask.server!, ask.tool!, true);
+    }
+    _end(true);
+  }
+
   void _end(bool ok) {
     final ask = asking;
     if (ask == null) return;
     asking = null;
     if (!ask._done.isCompleted) ask._done.complete(ok);
     notifyListeners();
+  }
+
+  /// What the person said while an ask is open: a yes or a no in it ends
+  /// the ask. True when it was taken as the answer.
+  bool heard(String said) {
+    if (asking == null) return false;
+    switch (answerIn(said)) {
+      case true:
+        approve();
+        return true;
+      case false:
+        cancel();
+        return true;
+      case null:
+        return false;
+    }
+  }
+
+  static const _yes = {
+    'evet', 'onayla', 'onaylıyorum', 'onay', 'tamam', 'olur', 'yap',
+    'yes', 'yeah', 'approve', 'confirm', 'okay', 'ok', 'sure',
+  };
+  static const _no = {
+    'hayır', 'vazgeç', 'iptal', 'yapma', 'dur', 'istemiyorum', 'olmaz',
+    'no', 'cancel', 'stop', "don't", 'nope',
+  };
+
+  /// A short answer's yes (true) or no (false); null when it is neither or
+  /// both ("evet ama yapma"), or too long to be an answer.
+  @visibleForTesting
+  static bool? answerIn(String said) {
+    final words = said
+        .replaceAll('İ', 'i')
+        .replaceAll('I', 'ı')
+        .toLowerCase()
+        .replaceAll(RegExp(r"[^\p{L}' ]", unicode: true), ' ')
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (words.isEmpty || words.length > 6) return null;
+    final yes = words.any(_yes.contains);
+    final no = words.any(_no.contains);
+    if (yes == no) return null;
+    return yes;
+  }
+
+  /// No window open: the ask as a desktop notification with its buttons
+  /// (`notify-send --wait`; Plasma shows the actions).
+  Future<void> _notify(AjanApprovalAsk ask) async {
+    try {
+      final p = await Process.start('notify-send', [
+        '--app-name=LifeOS Yankı',
+        '--icon=tr.com.lifeos.Yanki',
+        '--urgency=critical',
+        '--wait',
+        '--action=evet=${l('Onayla')}',
+        if (ask.canAllowAlways) '--action=hep=${l('Hep izin ver')}',
+        '--action=hayir=${l('Vazgeç')}',
+        l('Yankı onay istiyor: {0}', [ask.title]),
+        ask.detail,
+      ]);
+      unawaited(ask._done.future.then((_) => p.kill()));
+      final out = await p.stdout
+          .transform(const SystemEncoding().decoder)
+          .join();
+      if (!identical(asking, ask)) return;
+      switch (out.trim()) {
+        case 'evet':
+          approve();
+        case 'hep':
+          await allowAlways();
+        case 'hayir':
+          cancel();
+      }
+    } catch (_) {
+      // No notify-send: the ask is still answered by voice.
+    }
   }
 }

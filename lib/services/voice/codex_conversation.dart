@@ -9,10 +9,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../ai/ai_assistant.dart';
+import 'ajan_approval.dart';
 import 'ajan_tools.dart';
 import 'ajan_voice.dart';
 import 'codex_app_server.dart';
 import 'live_conversation.dart';
+import 'speaker_guard.dart';
 
 /// Folio Ajan's voice through the lawyer's ChatGPT subscription: the
 /// official `codex app-server`, its realtime voice over WebRTC (`v3`).
@@ -62,21 +64,30 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   /// The agent's reasoning: low keeps the spoken answer quick.
   String effort = 'low';
 
+  /// The lawyer wears headphones: no echo to cancel ([VoiceSettings]).
+  bool headphones = false;
+
   /// What Codex offers here: its models (with their reasoning levels) and
   /// its voices, for the settings.
   Future<CodexCatalog> catalog() async {
     if (_catalog case final c?) return c;
-    final server = _server ??= await _open();
+    final server = await _alive();
     final models = await server.request('model/list', {});
-    final work = await Directory.systemTemp.createTemp('lifeos-yanki-codex-');
-    final probe = await server.request('thread/start', {
-      'ephemeral': true,
-      'cwd': work.path,
-      'environments': <Object?>[],
-    });
-    final voices = await server.request('thread/realtime/listVoices', {
-      'threadId': (probe['thread'] as Map)['id'],
-    });
+    final work = await AiAssistant.privateTemp('lifeos-yanki-codex-');
+    final Map<String, Object?> voices;
+    try {
+      final probe = await server.request('thread/start', {
+        'ephemeral': true,
+        'cwd': work.path,
+        'environments': <Object?>[],
+      });
+      voices = await server.request('thread/realtime/listVoices', {
+        'threadId': (probe['thread'] as Map)['id'],
+      });
+    } finally {
+      // The probe thread has no environment: its folder is never read.
+      _remove(work);
+    }
     final catalog = _catalog = CodexCatalog(
       [
         for (final m in (models['data'] as List? ?? const []).whereType<Map>())
@@ -118,8 +129,9 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     voice = name;
     try {
       await _start(greeting: true);
-      if (_thread == null) return;
-      await _server!.request('thread/realtime/appendText', {
+      final server = _server;
+      if (_thread == null || server == null) return;
+      await server.request('thread/realtime/appendText', {
         'threadId': _thread,
         'role': 'user',
         'text': Dil.en
@@ -245,7 +257,8 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   /// The voice session the program's answers belong to: one for each
   /// conversation, kept after a late connection is asked again.
   String _conversation = '';
-  int _working = 0;
+  final _working = WorkCount();
+  Directory? _work;
   bool _agentBusy = false;
   DateTime _lastActivity = DateTime.now();
   Timer? _clock;
@@ -307,11 +320,11 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         throw _Refused(l('Yapay zekâ kapalı.'));
       }
       step('ayarlar');
-      final server = _server ??= await _open();
+      final server = await _alive();
       step('codex açıldı');
       final tools = greeting ? <Map<String, Object?>>[] : await _declarations();
       step('araçlar hazır (${tools.length})');
-      final work = await Directory.systemTemp.createTemp('lifeos-yanki-codex-');
+      final work = _work = await AiAssistant.privateTemp('lifeos-yanki-codex-');
       Future<String> newThread() async {
         final started = await server.request('thread/start', {
           'ephemeral': true,
@@ -337,13 +350,21 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
       step('thread/start');
 
       _mic = await navigator.mediaDevices.getUserMedia({
+        // flutter_webrtc's Linux build (1.6, flutter_media_stream.cc,
+        // getAudioProcessingFlag) reads these flat keys into libwebrtc's
+        // audio options, so they take effect there too. On headphones the
+        // voice cannot come back through the microphone: echo cancellation
+        // would only dull the lawyer's own words, as on Gemini.
         'audio': {
-          'echoCancellation': true,
+          'echoCancellation': !headphones,
           'noiseSuppression': true,
           'autoGainControl': true,
         },
         'video': false,
       });
+      // Yankı's own ear beside WebRTC's, to tell the person's turns from
+      // another voice's (Settings › Ses › Yalnız benim sesim).
+      await SpeakerGuard.instance.listen();
       // OpenAI answers the voice's connection in one or two seconds, but
       // now and then only after half a minute: Folio Ajan stood at
       // "Bağlanıyor" (22 Kasım 2026). An answer that is late is not waited
@@ -455,11 +476,44 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   }
 
   Future<CodexAppServer> _open() async {
-    final work = await Directory.systemTemp.createTemp('folio-codex-');
-    final server = await CodexAppServer.start(cwd: work.path);
+    final work = await AiAssistant.privateTemp('folio-codex-');
+    final CodexAppServer server;
+    try {
+      server = await CodexAppServer.start(cwd: work.path);
+    } catch (_) {
+      _remove(work);
+      rethrow;
+    }
     server.onRequest = _request;
     server.notifications.listen(_notification);
+    unawaited(
+      server.exited.then((_) {
+        _remove(work);
+        // A Codex that ended (crashed, or was killed) is not asked again:
+        // the next request starts a fresh one ([_alive]).
+        if (identical(_server, server)) _server = null;
+      }),
+    );
     return server;
+  }
+
+  Future<CodexAppServer>? _opening;
+
+  /// The running app-server, or one started: one at a time, however many
+  /// ask at once ([catalog] beside [_start] once left a second Codex
+  /// running). A server that has exited is dropped for a fresh one.
+  Future<CodexAppServer> _alive() {
+    final s = _server;
+    if (s != null && !s.hasExited) return Future.value(s);
+    _server = null;
+    if (s != null) unawaited(s.close());
+    return _opening ??= _open()
+        .then((s) => _server = s)
+        .whenComplete(() => _opening = null);
+  }
+
+  static void _remove(Directory? dir) {
+    if (dir != null) unawaited(AiAssistant.removeTemp(dir));
   }
 
   @visibleForTesting
@@ -566,9 +620,13 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
       await mic?.dispose();
       await pc?.close();
     } catch (_) {}
+    await SpeakerGuard.instance.stopListening();
+    _verdict = null;
     _heard = _said = null;
     _spoken = [];
-    _working = 0;
+    _working.reset();
+    _remove(_work);
+    _work = null;
     _agentBusy = false;
     _set(LiveState.off);
   }
@@ -592,7 +650,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     // seconds: the state stayed "thinking" and the quiet was never counted
     // (21 Kasım 2026).
     if (quiet > const Duration(seconds: 4)) _heard = _said = null;
-    final working = _working > 0 || _agentBusy;
+    final working = _working.any || _agentBusy;
     final s = working
         ? LiveState.working
         : _said != null
@@ -629,7 +687,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     final name = '${params['tool']}';
     final args = ((params['arguments'] as Map?) ?? {}).cast<String, Object?>();
     steps.add(name);
-    _working++;
+    final generation = _working.begin();
     _set(LiveState.working);
     try {
       if (!_given.contains(name)) {
@@ -643,10 +701,13 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
             '${out.substring(0, _most)}\n…(kısaltıldı; daha dar bir istekle '
             'tekrar sor)';
       }
+      // A screenshot goes to Codex's agent as a picture it looks at.
+      final images = _tools?.takeImages() ?? const <String>[];
       return {
         'success': true,
         'contentItems': [
           {'type': 'inputText', 'text': out},
+          for (final i in images) {'type': 'inputImage', 'imageUrl': i},
         ],
       };
     } catch (e) {
@@ -657,7 +718,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         ],
       };
     } finally {
-      _working--;
+      _working.end(generation);
       _lastActivity = DateTime.now();
       notifyListeners();
     }
@@ -707,6 +768,10 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
 
   @visibleForTesting
   set conversationForTest(String id) => _conversation = id;
+
+  /// Tool calls still at work, for the tests.
+  @visibleForTesting
+  int get workingForTest => _working.value;
 
   /// The heavy work handed on: the program's answer goes to the voice to be
   /// read as it is (`thread/realtime/appendSpeech`); the agent is told only
@@ -801,8 +866,26 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   }
 
   void _done(String role, String text) {
+    final verdict = _verdict;
+    if (role == 'user' && verdict != null) {
+      _verdict = null;
+      unawaited(verdict.then((mine) => _doneChecked(role, text, mine)));
+      return;
+    }
+    _doneChecked(role, text, true);
+  }
+
+  void _doneChecked(String role, String text, bool? mine) {
     _lastActivity = DateTime.now();
+    if (role == 'user' && mine == false) {
+      (_heard ?? _line('avukat')).text = l('(başka bir ses; cevap verilmedi)');
+      _heard = null;
+      notifyListeners();
+      return;
+    }
     if (role == 'user') {
+      // An open ask answered in the person's own words ("evet").
+      AjanApprovals.instance.heard(text);
       if (text.isNotEmpty) (_heard ?? _line('avukat')).text = text.trim();
       _heard = null;
       if (text.trim().isNotEmpty) {
@@ -840,11 +923,43 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         debugPrint('Yankı · Codex sesi: ${e['error']}');
         return;
       }
-      if ('${e['type']}' == 'input_audio_buffer.speech_started') {
+      final type = '${e['type']}';
+      if (type == 'input_audio_buffer.speech_started') {
         _said = null;
+        _turnItem = e['item_id'] as String?;
+        SpeakerGuard.instance.turnStarted();
         notifyListeners();
+      } else if (type == 'input_audio_buffer.speech_stopped') {
+        final item = e['item_id'] as String? ?? _turnItem;
+        final verdict = _verdict = SpeakerGuard.instance.turnEnded();
+        unawaited(verdict.then((mine) {
+          if (mine == false) _notMine(item);
+        }));
       }
     } catch (_) {}
+  }
+
+  /// The realtime item of the turn being spoken.
+  String? _turnItem;
+
+  /// Whether the last turn was the person's, as [SpeakerGuard] says.
+  Future<bool?>? _verdict;
+
+  /// Another voice's turn: its answer stopped and the turn taken out of
+  /// the conversation, as if it had not been said.
+  void _notMine(String? item) {
+    final events = _events;
+    if (events == null) return;
+    void send(Map<String, Object?> m) {
+      try {
+        unawaited(events.send(RTCDataChannelMessage(jsonEncode(m))));
+      } catch (_) {}
+    }
+
+    send({'type': 'response.cancel'});
+    send({'type': 'output_audio_buffer.clear'});
+    if (item != null) send({'type': 'conversation.item.delete', 'item_id': item});
+    trace?.call('başka bir ses: tur yok sayıldı');
   }
 }
 

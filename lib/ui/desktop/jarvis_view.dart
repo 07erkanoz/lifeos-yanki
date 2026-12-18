@@ -4,6 +4,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
 import '../../l10n/dil.dart';
@@ -74,11 +75,29 @@ class _JarvisViewState extends State<JarvisView>
   /// Seconds since shown; the sphere runs on it.
   final _clock = ValueNotifier<double>(0);
   final _motion = AjanMotion();
-  late final Ticker _ticker = createTicker(_tick);
+  late final Ticker _ticker = createTicker((_) => _frame());
+
+  /// The screen's own time, kept apart from the ticker's: the ticker stops
+  /// and starts again with the voice, and the figures must not jump back.
+  final _watch = Stopwatch()..start();
+
+  /// The slower beat while nothing happens (see [_pace]).
+  Timer? _slow;
   late final Timer _minute;
   final _text = TextEditingController();
   final _focus = FocusNode();
+
+  /// The approval box, brought to the keyboard and the screen reader as
+  /// it appears ([_announce]).
+  final _approvalFocus = FocusNode(debugLabel: 'Onay');
+  AjanApprovalAsk? _announced;
   double _last = 0;
+  bool _still = false;
+
+  /// A frame of the calm screen this often: the idle drift is slow enough
+  /// to read the same at half the rate, and the nebula shader and the
+  /// blurred panels are drawn half as often.
+  static const _idleStep = Duration(milliseconds: 33);
 
   FolioAjan get ajan => widget.ajan;
 
@@ -99,21 +118,66 @@ class _JarvisViewState extends State<JarvisView>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final still = MediaQuery.disableAnimationsOf(context);
-    if (still && _ticker.isActive) _ticker.stop();
-    if (!still && !_ticker.isActive) _ticker.start();
+    _still = MediaQuery.disableAnimationsOf(context);
+    _pace();
   }
 
-  void _tick(Duration elapsed) {
-    final t = elapsed.inMicroseconds / 1e6;
+  void _frame() {
+    final t = _watch.elapsedMicroseconds / 1e6;
     final dt = (t - _last).clamp(0.0, .1);
     _last = t;
     _motion.step(t, dt * 60, _mood, ajan.voice.level.value);
     _clock.value = t;
+    // Done settling after the voice went quiet: down to the slower beat.
+    if (_ticker.isActive && _calm) _pace();
+  }
+
+  /// Nothing heard, said or worked on, and every mood eased out.
+  bool get _calm =>
+      !ajan.voice.active &&
+      _mood == _Mood.idle &&
+      _motion.listen + _motion.speak + _motion.work < .01;
+
+  /// Every frame while the voice lives or a mood eases; a slower beat when
+  /// calm; one still frame when the desktop asks for no animation.
+  void _pace() {
+    if (_still) {
+      _ticker.stop();
+      _slow?.cancel();
+      _slow = null;
+      _frame();
+    } else if (!_calm) {
+      _slow?.cancel();
+      _slow = null;
+      if (!_ticker.isActive) _ticker.start();
+    } else {
+      _ticker.stop();
+      _slow ??= Timer.periodic(_idleStep, (_) => _frame());
+    }
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _pace();
+    setState(() {});
+  }
+
+  /// A new approval said aloud by the screen reader and given the
+  /// keyboard: it waits for the person, who may not be looking.
+  void _announce(AjanApprovalAsk? ask) {
+    if (identical(ask, _announced)) return;
+    _announced = ask;
+    if (ask == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(AjanApprovals.instance.asking, ask)) return;
+      _approvalFocus.requestFocus();
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        l('Onay: {0}', [ask.title]),
+        Directionality.of(context),
+        assertiveness: Assertiveness.assertive,
+      );
+    });
   }
 
   @override
@@ -124,7 +188,9 @@ class _JarvisViewState extends State<JarvisView>
       ..shown -= 1
       ..removeListener(_changed);
     _minute.cancel();
+    _slow?.cancel();
     _ticker.dispose();
+    _approvalFocus.dispose();
     _clock.dispose();
     _text.dispose();
     _focus.dispose();
@@ -790,67 +856,103 @@ class _JarvisViewState extends State<JarvisView>
           ),
         );
     final title = l('Onay: {0}', [ask.title]);
-    return _box([
-      Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+    // One stop for the screen reader ([_announce] says it aloud as it
+    // appears) and for the keyboard: Tab goes on to Vazgeç and Onayla, and
+    // no key press approves by accident.
+    return Semantics(
+      container: true,
+      child: Focus(
+        focusNode: _approvalFocus,
+        child: _box([
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.gpp_maybe_outlined, size: 18, color: _K.label),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    st.headCaps ? title.toUpperCase() : title,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: st.headCaps ? st.headTrack : 0,
-                      color: _K.bright,
+                Row(
+                  children: [
+                    Icon(Icons.gpp_maybe_outlined, size: 18, color: _K.label),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        st.headCaps ? upper(title) : title,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: st.headCaps ? st.headTrack : 0,
+                          color: _K.bright,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  l('Yankı bunu yapmak istiyor:'),
+                  style: TextStyle(fontSize: 12, color: _K.muted),
+                ),
+                const SizedBox(height: 6),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 140),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      ask.detail,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontFamily: ajanMono,
+                        color: _K.bright,
+                      ),
                     ),
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              l('Yankı bunu yapmak istiyor:'),
-              style: TextStyle(fontSize: 12, color: _K.muted),
-            ),
-            const SizedBox(height: 6),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 140),
-              child: SingleChildScrollView(
-                child: SelectableText(
-                  ask.detail,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontFamily: ajanMono,
-                    color: _K.bright,
-                  ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        l('“Evet” deyin ya da seçin.'),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF8FB4D8),
+                        ),
+                      ),
+                    ),
+                    button(
+                      l('Vazgeç'),
+                      AjanApprovals.instance.cancel,
+                      main: false,
+                    ),
+                    if (AjanApprovals.instance.asking?.canAllowAlways ??
+                        false) ...[
+                      const SizedBox(width: 10),
+                      button(
+                        l('Hep izin ver'),
+                        () => unawaited(AjanApprovals.instance.allowAlways()),
+                        main: false,
+                      ),
+                    ],
+                    const SizedBox(width: 10),
+                    button(
+                      l('Onayla'),
+                      AjanApprovals.instance.approve,
+                      main: true,
+                    ),
+                  ],
                 ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                button(l('Vazgeç'), AjanApprovals.instance.cancel, main: false),
-                const SizedBox(width: 10),
-                button(l('Onayla'), AjanApprovals.instance.approve, main: true),
               ],
             ),
-          ],
-        ),
+          ),
+        ]),
       ),
-    ]);
+    );
   }
 
   Widget _bottom() {
     final voiceOn = ajan.settings.on;
     final talking = ajan.voice.active;
     final approval = AjanApprovals.instance.asking;
+    _announce(approval);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -932,7 +1034,7 @@ class _JarvisViewState extends State<JarvisView>
               const SizedBox(width: 12),
               Tooltip(
                 message: !voiceOn
-                    ? l('Ses kapalı: Ayarlar › Hızlı arama')
+                    ? l('Ses kapalı: Ayarlar › Ses')
                     : talking
                     ? l('Konuşmayı bitir')
                     : l('Konuşmayı başlat'),
@@ -1001,7 +1103,21 @@ class _PulseState extends State<_Pulse> with SingleTickerProviderStateMixin {
   late final _c = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 900),
-  )..repeat(reverse: true);
+  );
+
+  /// Beating unless the desktop asks for no animation: then a steady,
+  /// fully lit dot.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _c
+        ..stop()
+        ..value = 1;
+    } else if (!_c.isAnimating) {
+      _c.repeat(reverse: true);
+    }
+  }
 
   @override
   void dispose() {

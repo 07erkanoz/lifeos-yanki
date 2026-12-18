@@ -47,6 +47,72 @@ void main() {
     }
     c.close();
   });
+  // YANKI_LIFEOS=<a lifeos program> (the installed one by default): its
+  // reading tools run without an ask, its changing ones ask first.
+  test('LifeOS reads without asking and asks before a change', () async {
+    final lifeos =
+        Platform.environment['YANKI_LIFEOS'] ?? McpServers.which('lifeos');
+    if (!live || lifeos == null) return;
+    final asked = <String>[];
+    final c = McpClient(
+      McpServerConfig(
+        id: 'lifeos',
+        name: 'LifeOS Linux',
+        command: lifeos,
+        args: const ['mcp', 'sun'],
+        builtIn: true,
+      ),
+      approve: (title, detail, {server, tool}) async {
+        asked.add(tool ?? title);
+        return false;
+      },
+    );
+    final tools = await c.declarations();
+    final names = {for (final t in tools) '${t['name']}'};
+    // ignore: avoid_print
+    print('lifeos: ${tools.length} araç, değiştiren: ${c.changing.length}');
+    for (final t in tools) {
+      final name = '${t['name']}';
+      // Codex and Gemini take these names only.
+      expect(
+        RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(name),
+        isTrue,
+        reason: name,
+      );
+      expect((t['inputSchema'] as Map)['type'], 'object', reason: name);
+    }
+    for (final reading in [
+      'lifeos_doctor',
+      'lifeos_services',
+      'lifeos_server_exec',
+      'lifeos_settings',
+    ]) {
+      if (names.contains(reading)) {
+        expect(
+          c.changing.contains(reading.substring(7)),
+          isFalse,
+          reason: reading,
+        );
+      }
+    }
+    if (names.contains('lifeos_lifeos_read')) {
+      final out = await c.call('lifeos_lifeos_read', {
+        'command': ['sürümler', '--json'],
+      });
+      // ignore: avoid_print
+      print('lifeos_read: ${out.length > 160 ? out.substring(0, 160) : out}');
+      expect(out, isNot(contains('onay')));
+      final refused = await c.call('lifeos_lifeos_read', {
+        'command': ['mağaza', 'kur', 'vlc'],
+      });
+      expect(refused, contains('hata'));
+    }
+    expect(asked, isEmpty);
+    final change = await c.call('lifeos_app_install', {'id': 'arch:vlc'});
+    expect(asked, ['app_install']);
+    expect(change, contains('onaylanmadi'));
+    c.close();
+  });
   test('an added server (a command that is not MCP) fails cleanly', () async {
     final (n, err) = await McpClient.probe(
       const McpServerConfig(id: 'yok', name: 'Yok', command: '/bin/false'),

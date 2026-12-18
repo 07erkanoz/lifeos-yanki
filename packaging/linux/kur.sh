@@ -25,12 +25,21 @@ else
   apps="/usr/share/applications"; icons="/usr/share/icons/hicolor"
   sudo="sudo"
 fi
-autostart="$HOME/.config/autostart/tr.com.lifeos.Yanki-autostart.desktop"
+# The login entry goes where the install goes: the system's for everyone,
+# the person's own for --kullanici (0.2.0: it always went to ~/.config).
+if [ "$user" = 1 ]; then
+  autostart="$HOME/.config/autostart/tr.com.lifeos.Yanki-autostart.desktop"
+else
+  autostart="/etc/xdg/autostart/tr.com.lifeos.Yanki-autostart.desktop"
+fi
 if [ "$remove" = 1 ]; then
   $sudo rm -rf "$opt"
   $sudo rm -f "$bin/lifeos-yanki" "$apps/tr.com.lifeos.Yanki.desktop" \
-    "$icons/512x512/apps/tr.com.lifeos.Yanki.png"
-  rm -f "$autostart"
+    "$icons"/*/apps/tr.com.lifeos.Yanki.png
+  # A copy the person turned off (Hidden=true) is theirs: kept.
+  if [ -f "$autostart" ] && ! grep -qi '^Hidden=true' "$autostart"; then
+    $sudo rm -f "$autostart"
+  fi
   echo "LifeOS Yankı kaldırıldı. Ayarlar ~/.local/share/tr.com.lifeos.Yanki içinde duruyor."
   exit 0
 fi
@@ -42,8 +51,11 @@ $sudo ln -sf "$opt/lifeos-yanki" "$bin/lifeos-yanki"
 $sudo install -m644 "$here/tr.com.lifeos.Yanki.desktop" "$apps/"
 $sudo install -m644 "$root/assets/branding/lifeos_yanki.png" \
   "$icons/512x512/apps/tr.com.lifeos.Yanki.png"
-mkdir -p "$(dirname "$autostart")"
-install -m644 "$here/tr.com.lifeos.Yanki-autostart.desktop" "$autostart"
+for s in 48 64 128 256; do
+  $sudo install -Dm644 "$here/simgeler/$s.png" "$icons/${s}x${s}/apps/tr.com.lifeos.Yanki.png"
+done
+$sudo mkdir -p "$(dirname "$autostart")"
+$sudo install -m644 "$here/tr.com.lifeos.Yanki-autostart.desktop" "$autostart"
 command -v update-desktop-database >/dev/null && $sudo update-desktop-database "$apps" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && $sudo gtk-update-icon-cache -q "$icons" 2>/dev/null || true
 echo "LifeOS Yankı kuruldu: $bin/lifeos-yanki"

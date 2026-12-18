@@ -259,6 +259,7 @@ class FolioAjan extends ChangeNotifier {
       return t;
     }
     _voiceConversation = conversation;
+    _voiceThread?.close();
     final place = conversation.replaceAll(RegExp(r'[^A-Za-z0-9-]'), '');
     return _voiceThread = AiThread(
       'ses-${place.isEmpty ? DateTime.now().millisecondsSinceEpoch : place}',
@@ -414,6 +415,7 @@ class FolioAjan extends ChangeNotifier {
       ..headphones = s.headphones
       ..voice = s.voice;
     codex
+      ..headphones = s.headphones
       ..voice = s.codexVoice
       ..model = s.codexModel
       ..effort = s.codexEffort
@@ -487,29 +489,71 @@ class FolioAjan extends ChangeNotifier {
     askError = null;
     steps.clear();
     asking = true;
-    _cancel = Completer<void>();
+    final cancel = _cancel = Completer<void>();
+    final done = Completer<void>();
+    final before = _running;
+    _running = done.future;
     notifyListeners();
     try {
-      final got = await askFolio(
+      // A cleared question's Claude was killed; it is let end before the
+      // next one starts, so that two never run side by side.
+      if (before != null) await before;
+      if (cancel.isCompleted) return;
+      final got = await _askFolio(
         text,
+        cancel.future,
         onEvent: (e) {
+          if (cancel.isCompleted) return;
           if (e is AiStep && !e.done) {
             steps.add(e.label);
             notifyListeners();
           }
         },
       );
-      if (!(_cancel?.isCompleted ?? true)) answer = got;
+      if (!cancel.isCompleted) answer = got;
     } catch (e) {
-      askError = '$e';
+      if (!cancel.isCompleted) askError = '$e';
     } finally {
-      asking = false;
-      notifyListeners();
+      done.complete();
+      if (identical(_running, done.future)) _running = null;
+      // A question cleared meanwhile is not this one's to end.
+      if (identical(_cancel, cancel)) {
+        asking = false;
+        notifyListeners();
+      }
     }
   }
 
+  /// The written question still running, cleared or not.
+  Future<void>? _running;
+
+  /// [askFolio], with the palette's cancel handed to Claude: clearing the
+  /// answer kills the program, not only its answer. (askFolio itself takes
+  /// no cancel; its switches are the same here.)
+  static Future<String> _askFolio(
+    String question,
+    Future<void> cancel, {
+    void Function(AiEvent event)? onEvent,
+  }) async {
+    final settings = await AiSettings.load();
+    if (!settings.enabled || !settings.consented) {
+      return 'Yapay zekâ kapalı.';
+    }
+    final provider = await AiRelay.usable(settings);
+    if (provider == null) {
+      return 'Claude Code kurulu ya da oturum açık değil; bu işi kendin yap.';
+    }
+    return AiAssistant.ask(
+      provider,
+      spokenPrompt(question, DateTime.now()),
+      tier: AiTier.normal,
+      onEvent: onEvent,
+      cancel: cancel,
+    );
+  }
+
   void clearAnswer() {
-    _cancel?.complete();
+    if (_cancel case final c? when !c.isCompleted) c.complete();
     _cancel = null;
     question = answer = '';
     askError = null;

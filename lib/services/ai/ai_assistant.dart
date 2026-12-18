@@ -65,6 +65,20 @@ class AiThread {
   AiThread(this.place);
   final String place;
   final ids = <AiProvider, String>{};
+
+  /// Where Claude runs for this thread: one private folder for all its
+  /// questions, as `--resume` finds a conversation by the folder it was
+  /// held in.
+  Future<Directory>? _folder;
+  Future<Directory> folder() =>
+      _folder ??= AiAssistant.privateTemp('lifeos-yanki-$place-');
+
+  /// The thread is over: its folder goes.
+  void close() {
+    final f = _folder;
+    _folder = null;
+    if (f != null) unawaited(f.then(AiAssistant.removeTemp, onError: (_) {}));
+  }
 }
 
 /// Yankı's AI switches. The voice is turned on in its own settings
@@ -121,6 +135,20 @@ abstract final class AiAssistant {
 
   static void stop(Process process) => process.kill();
 
+  /// A temporary folder only this user can enter (createTemp already makes
+  /// it so on Linux; said again, not trusted to the platform).
+  static Future<Directory> privateTemp(String prefix) async {
+    final dir = await Directory.systemTemp.createTemp(prefix);
+    if (!Platform.isWindows) await Process.run('chmod', ['700', dir.path]);
+    return dir;
+  }
+
+  static Future<void> removeTemp(Directory dir) async {
+    try {
+      await dir.delete(recursive: true);
+    } catch (_) {}
+  }
+
   static Future<AiStatus> status(AiProvider provider) async {
     final path = find(provider.command);
     if (path == null) return AiStatus(provider);
@@ -167,11 +195,13 @@ abstract final class AiAssistant {
       'gerektiğinde kullan; bilmediğini uydurma, bulamadığını söyle.';
 
   /// The tools Claude may run without asking: those that only read, of
-  /// every server on. Listed once a session; changes need the voice,
-  /// which asks the person on screen.
-  static Future<List<String>> _allowed() async {
+  /// every server on; and those it may never run: every changing one, and
+  /// every tool of a server that did not say what it has. Listed once a
+  /// session; changes need the voice, which asks the person on screen.
+  static Future<({List<String> allowed, List<String> denied})>
+  _toolRules() async {
     final servers = await McpServers.instance.load();
-    final names = <String>[];
+    final allowed = <String>[], denied = <String>[];
     await Future.wait([
       for (final s in servers)
         if (s.on)
@@ -179,20 +209,52 @@ abstract final class AiAssistant {
             final c = McpClient(s);
             try {
               await c.declarations().timeout(const Duration(seconds: 25));
-              for (final t in c.readOnly) {
-                names.add('mcp__${s.id}__$t');
+              final reading = c.readOnly, changing = c.changing;
+              if (reading.isEmpty && changing.isEmpty) {
+                // Not answering (or nothing listed): none of its tools is
+                // known to only read, so the whole server is denied.
+                denied.add('mcp__${s.id}');
+              }
+              for (final t in reading) {
+                allowed.add('mcp__${s.id}__$t');
+              }
+              for (final t in changing) {
+                denied.add('mcp__${s.id}__$t');
               }
             } catch (_) {
+              denied.add('mcp__${s.id}');
             } finally {
               c.close();
             }
           }(),
     ]);
-    return names;
+    return (allowed: allowed, denied: denied);
   }
 
-  static List<String>? _allowedCache;
-  static DateTime? _allowedAt;
+  static ({List<String> allowed, List<String> denied})? _rulesCache;
+  static DateTime? _rulesAt;
+
+  /// The flags that keep `claude -p` to reading, whatever the person's own
+  /// Claude settings say: `--restricted` ignores the user, project and
+  /// local settings files (their allow rules, defaultMode and hooks; the
+  /// sign-in is not in them), `dontAsk` denies every tool not allowed
+  /// here, nobody is there to answer a prompt, and every changing tool is
+  /// denied by name besides (a deny rule wins over any allow rule).
+  @visibleForTesting
+  static List<String> permissionArgs(
+    List<String> allowed,
+    List<String> denied,
+  ) => [
+    '--restricted',
+    '--permission-mode',
+    'dontAsk',
+    '--permission-prompts',
+    'none',
+    if (allowed.isNotEmpty) ...['--allowedTools', allowed.join(',')],
+    if (denied.isNotEmpty) ...['--disallowedTools', denied.join(',')],
+    '--tools',
+    '',
+  ];
 
   /// [prompt] asked of Claude Code (`claude -p`), with the MCP servers on;
   /// its answer's text.
@@ -215,19 +277,55 @@ abstract final class AiAssistant {
     }
     final path = find(provider.command);
     if (path == null) throw AiFailure(l('Claude Code kurulu değil.'));
-    final at = _allowedAt;
-    if (_allowedCache == null ||
+    var cancelled = false;
+    unawaited(cancel?.then((_) => cancelled = true));
+    final at = _rulesAt;
+    if (_rulesCache == null ||
         at == null ||
         DateTime.now().difference(at) > const Duration(minutes: 10)) {
-      _allowedCache = await _allowed();
-      _allowedAt = DateTime.now();
+      _rulesCache = await _toolRules();
+      _rulesAt = DateTime.now();
     }
-    final folder = await Directory(
-      p.join(
-        Directory.systemTemp.path,
-        'lifeos-yanki-${thread?.place ?? DateTime.now().millisecondsSinceEpoch}',
-      ),
-    ).create(recursive: true);
+    final rules = _rulesCache!;
+    if (cancelled) throw AiFailure(l('Claude cevap vermedi.'));
+    // The MCP servers' settings may hold their secrets (`env`): in a file
+    // only this user can read, not on a command line every user can see.
+    final run = await privateTemp('lifeos-yanki-run-');
+    try {
+      final config = File(p.join(run.path, 'mcp.json'));
+      await config.writeAsString('');
+      if (!Platform.isWindows) await Process.run('chmod', ['600', config.path]);
+      await config.writeAsString(jsonEncode(McpServers.instance.claudeConfig()));
+      final folder = thread == null ? run : await thread.folder();
+      return await _run(
+        path,
+        provider,
+        prompt,
+        config: config.path,
+        folder: folder.path,
+        rules: rules,
+        tier: tier,
+        onEvent: onEvent,
+        thread: thread,
+        cancel: cancel,
+      );
+    } finally {
+      await removeTemp(run);
+    }
+  }
+
+  static Future<String> _run(
+    String path,
+    AiProvider provider,
+    String prompt, {
+    required String config,
+    required String folder,
+    required ({List<String> allowed, List<String> denied}) rules,
+    AiTier? tier,
+    void Function(AiEvent event)? onEvent,
+    AiThread? thread,
+    Future<void>? cancel,
+  }) async {
     final resume = thread?.ids[provider];
     final process = await Process.start(
       path,
@@ -244,14 +342,9 @@ abstract final class AiAssistant {
           tier.effort,
         ],
         '--mcp-config',
-        jsonEncode(McpServers.instance.claudeConfig()),
+        config,
         '--strict-mcp-config',
-        if (_allowedCache!.isNotEmpty) ...[
-          '--allowedTools',
-          _allowedCache!.join(','),
-        ],
-        '--tools',
-        '',
+        ...permissionArgs(rules.allowed, rules.denied),
         '--output-format',
         'stream-json',
         '--verbose',
@@ -259,9 +352,11 @@ abstract final class AiAssistant {
         if (thread == null) '--no-session-persistence',
         '--disable-slash-commands',
       ],
-      workingDirectory: folder.path,
+      workingDirectory: folder,
       environment: environment(),
     );
+    // Stopped from the screen: the program and its MCP servers end. A
+    // cancel that came before the start kills it at once.
     unawaited(cancel?.then((_) => process.kill()));
     String? result;
     String? failure;

@@ -5,10 +5,16 @@ GenericName=Voice assistant
 GenericName[tr]=Sesli asistan
 Comment=LifeOS's voice AI assistant
 Comment[tr]=LifeOS'un sesli yapay zekâ asistanı
-Exec=lifeos-yanki %U
+Exec=lifeos-yanki
 Icon=tr.com.lifeos.Yanki
 StartupWMClass=tr.com.lifeos.Yanki
 Terminal=false
 Categories=Utility;
 Keywords=voice;assistant;agent;ai;mcp;
 Keywords[tr]=yankı;ses;ajan;asistan;yapay zekâ;mcp;
+Actions=ayarlar;
+
+[Desktop Action ayarlar]
+Name=Settings
+Name[tr]=Ayarlar
+Exec=lifeos-yanki --ayarlar

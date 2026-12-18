@@ -10,7 +10,7 @@ Future<bool> replaceFileIfChanged(File target, List<int> bytes) async {
     return false;
   }
   await target.parent.create(recursive: true);
-  final staging = await target.parent.createTemp('.folio-install-');
+  final staging = await target.parent.createTemp('.yanki-');
   try {
     final pending = File(p.join(staging.path, 'payload'));
     await pending.writeAsBytes(bytes, flush: true);

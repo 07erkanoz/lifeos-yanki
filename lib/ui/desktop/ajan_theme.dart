@@ -116,7 +116,7 @@ String liveStateLabel(LiveState s) => switch (s) {
   LiveState.connecting => l('Bağlanıyor…'),
   LiveState.listening => l('Dinliyorum'),
   LiveState.thinking => l('Düşünüyorum'),
-  LiveState.working => l('Folio’ya bakıyorum'),
+  LiveState.working => l('Araçlara bakıyorum'),
   LiveState.speaking => l('Konuşuyorum'),
 };
 

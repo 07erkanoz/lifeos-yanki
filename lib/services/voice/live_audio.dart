@@ -37,13 +37,22 @@ class LiveMicrophone {
   }
 
   Future<void> close() async {
-    final recorder = Recorder.instance;
-    if (recorder.isDeviceInitialized()) {
-      recorder.stopStreamingData();
-      recorder.deinit();
-    }
-    await _in?.cancel();
+    final sub = _in;
     _in = null;
+    // Recorder.instance is shared with the wake word, which takes the
+    // microphone back once a conversation ends. Only a microphone this
+    // object opened is let go of: a second stop() (the button, the session
+    // closing) or one after a failed open must not shut the wake word's.
+    if (sub != null) {
+      try {
+        final recorder = Recorder.instance;
+        if (recorder.isDeviceInitialized()) {
+          recorder.stopStreamingData();
+          recorder.deinit();
+        }
+      } catch (_) {}
+      await sub.cancel();
+    }
     level.value = 0;
   }
 }

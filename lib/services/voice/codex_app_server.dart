@@ -26,6 +26,13 @@ class CodexAppServer {
 
   Stream<Map<String, Object?>> get notifications => _notifications.stream;
 
+  final _exited = Completer<int>();
+
+  /// Completes with the exit code once the process has ended, by itself
+  /// or killed; every request then fails at once instead of timing out.
+  Future<int> get exited => _exited.future;
+  bool get hasExited => _exited.isCompleted;
+
   /// What the lawyer's own Codex loads that Folio's voice never uses:
   /// their MCP servers and plugins, each a program of its own (a node, a
   /// Python…). Folio gives its tools itself. Turned off for Folio's Codex
@@ -77,28 +84,57 @@ class CodexAppServer {
       },
     );
     final server = CodexAppServer._(process);
+    // Writing to a process that has ended fails on stdin's own future;
+    // unheard, that error would take the app down.
+    process.stdin.done.then((_) {}, onError: (Object _) {});
+    unawaited(process.exitCode.then(server._ended));
     process.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .listen(server._take);
     final sink = log == null ? null : File(log).openWrite();
     process.stderr.listen((b) => sink?.add(b));
-    await server.request('initialize', {
-      'clientInfo': {'name': 'lifeos-folio', 'version': '0'},
-      'capabilities': {'experimentalApi': true},
-    });
+    try {
+      await server.request('initialize', {
+        'clientInfo': {'name': 'lifeos-folio', 'version': '0'},
+        'capabilities': {'experimentalApi': true},
+      });
+    } catch (_) {
+      // Not left running behind a start that failed.
+      await server.close();
+      rethrow;
+    }
     server._send({'method': 'initialized'});
     return server;
   }
 
-  void _send(Map<String, Object?> message) =>
+  void _ended(int code) {
+    if (_exited.isCompleted) return;
+    _exited.complete(code);
+    final waiting = [..._waiting.values];
+    _waiting.clear();
+    for (final done in waiting) {
+      done.completeError(CodexError('Codex kapandı (çıkış kodu $code)'));
+    }
+  }
+
+  void _send(Map<String, Object?> message) {
+    if (hasExited) return;
+    try {
       _process.stdin.writeln(jsonEncode(message));
+    } catch (_) {
+      // The pipe closed under it: [_ended] fails what waits.
+    }
+  }
 
   Future<Map<String, Object?>> request(
     String method,
     Map<String, Object?> params, {
     Duration timeout = const Duration(seconds: 60),
   }) {
+    if (_exited.isCompleted) {
+      return Future.error(CodexError('Codex kapalı: $method'));
+    }
     final id = ++_next;
     final done = Completer<Map<String, Object?>>();
     _waiting[id] = done;

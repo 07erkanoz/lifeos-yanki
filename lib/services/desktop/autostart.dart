@@ -33,6 +33,14 @@ class Autostart {
 
   static Future<void> set(bool on) async {
     final own = _own;
+    // On, with the package's entry there: the person's copy goes, and the
+    // package's (kept up to date by it) starts Yankı again. A copy written
+    // whole stayed behind every change to the package's, and ran a missing
+    // program once Yankı was removed (19.12.2026 review).
+    if (on && await File('/etc/xdg/autostart/$_name').exists()) {
+      if (await own.exists()) await own.delete();
+      return;
+    }
     await own.parent.create(recursive: true);
     await own.writeAsString(
       '[Desktop Entry]\n'
@@ -46,6 +54,7 @@ class Autostart {
       'Terminal=false\n'
       'NoDisplay=true\n'
       'X-GNOME-Autostart-enabled=${on ? 'true' : 'false'}\n'
+      'X-KDE-autostart-after=panel\n'
       '${on ? '' : 'Hidden=true\n'}',
       flush: true,
     );

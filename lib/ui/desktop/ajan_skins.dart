@@ -527,19 +527,39 @@ class SpherePainter extends CustomPainter {
 
 // ---- Reaktör ----------------------------------------------------------------
 
-TextPainter _label(String text, Color color, double size, {String? font}) =>
-    TextPainter(
+/// A small label drawn on a figure, laid out again only when its words,
+/// colour or size change: the figures paint every frame, and a new
+/// TextPainter each time was a layout and native memory never let go.
+/// One per place it is drawn; it lives as long as Yankı runs.
+class _Label {
+  TextPainter? _painter;
+  String? _text;
+  Color? _color;
+  double? _size;
+
+  TextPainter of(String text, Color color, double size) {
+    final old = _painter;
+    if (old != null && text == _text && color == _color && size == _size) {
+      return old;
+    }
+    old?.dispose();
+    _text = text;
+    _color = color;
+    _size = size;
+    return _painter = TextPainter(
       text: TextSpan(
         text: text,
         style: TextStyle(
           color: color,
           fontSize: size,
-          fontFamily: font ?? 'JetBrainsMono',
+          fontFamily: 'JetBrainsMono',
           letterSpacing: size * .08,
         ),
       ),
       textDirection: TextDirection.ltr,
     )..layout();
+  }
+}
 
 /// Rings inside rings, turning against each other; the voice in bars round
 /// a bright core.
@@ -549,6 +569,7 @@ class ReactorPainter extends CustomPainter {
   final AjanMotion m;
 
   static const c = Color(0xFF3FE0FF);
+  static final _db = _Label();
 
   void _ring(
     Canvas canvas,
@@ -668,11 +689,9 @@ class ReactorPainter extends CustomPainter {
     );
 
     final db = (l * 60 + 18).round().toString().padLeft(2, '0');
-    _label(
-      dil.l('SES {0} dB', [db]),
-      c.withValues(alpha: .75),
-      11 * u,
-    ).paint(canvas, o + Offset(140 * u, -196 * u));
+    _db
+        .of(dil.l('SES {0} dB', [db]), c.withValues(alpha: .75), 11 * u)
+        .paint(canvas, o + Offset(140 * u, -196 * u));
   }
 
   @override
@@ -688,6 +707,7 @@ class GlobePainter extends CustomPainter {
   final AjanMotion m;
 
   static const c = Color(0xFF2BFFC6);
+  static final _live = _Label();
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -796,11 +816,9 @@ class GlobePainter extends CustomPainter {
         mark,
       );
     }
-    _label(
-      dil.l('AĞ ● CANLI'),
-      c.withValues(alpha: .7),
-      10 * u,
-    ).paint(canvas, o + Offset(-b, b + 8 * u));
+    _live
+        .of(dil.l('AĞ ● CANLI'), c.withValues(alpha: .7), 10 * u)
+        .paint(canvas, o + Offset(-b, b + 8 * u));
   }
 
   @override

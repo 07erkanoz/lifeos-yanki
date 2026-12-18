@@ -92,9 +92,16 @@ class LiveSession {
     bool webSearch = false,
     String voice = '',
   }) async {
-    final ws = _ws = await _connect(address, {
-      'x-goog-api-key': key,
-    }).timeout(const Duration(seconds: 20));
+    const patience = Duration(seconds: 20);
+    final connecting = _connect(address, {'x-goog-api-key': key});
+    final ws = _ws = await connecting.timeout(
+      patience,
+      onTimeout: () {
+        // A socket that opens after it was given up on is shut at once.
+        unawaited(connecting.then((w) => w.close(), onError: (_) {}));
+        throw TimeoutException(null, patience);
+      },
+    );
     ws.listen(
       _take,
       onDone: () => _end(
@@ -113,7 +120,14 @@ class LiveSession {
         voice: voice,
       ),
     );
-    await _ready.future.timeout(const Duration(seconds: 20));
+    try {
+      await _ready.future.timeout(const Duration(seconds: 20));
+    } catch (_) {
+      // Setup never answered (or the socket ended first): the socket is
+      // shut here, as no one else holds this session to close it.
+      await close();
+      rethrow;
+    }
   }
 
   void _send(Map<String, Object?> message) {

@@ -13,6 +13,7 @@ import '../../l10n/dil.dart';
 import '../platform/app_directories.dart';
 
 import 'live_audio.dart';
+import 'voice_print.dart';
 import 'vosk.dart';
 
 const _model = 'vosk-model-small-tr-0.3';
@@ -46,6 +47,19 @@ class WakeWord {
   double threshold = voskThresholds['orta']!;
   VoidCallback? onWake;
 
+  /// Wakes only for the voice taught to [VoicePrint] (Settings › Ses ›
+  /// Yalnız benim sesim).
+  bool onlyMe = false;
+
+  /// The log keeps what was heard word by word; off (the default since
+  /// 19.12.2026) it keeps only what Yankı did: others' words in the room
+  /// are not written anywhere.
+  bool keepHeard = false;
+
+  /// The last seconds of the microphone, for [VoicePrint] to say whose the
+  /// wake phrase was.
+  final _recent = RecentSound();
+
   Pointer<Void>? _modelPtr;
   VoskRecognizer? _recognizer;
   StreamSubscription<AudioDataContainer>? _in;
@@ -59,7 +73,13 @@ class WakeWord {
 
   /// What it heard and did, on this computer alone (vosk/duyulan.log, its
   /// last lines): why a wake did not come is read there.
-  Future<void> _log(String line) async {
+  Future<void> _logging = Future.value();
+
+  /// Lines written one after another: two at once lost one of them.
+  Future<void> _log(String line) =>
+      _logging = _logging.then((_) => _write(line));
+
+  Future<void> _write(String line) async {
     try {
       final f = File(
         '${(await _dir()).path}${Platform.pathSeparator}duyulan.log',
@@ -131,9 +151,24 @@ class WakeWord {
     return path;
   }
 
+  /// Words heard in the room, kept by older Yankı (before 19.12.2026) or
+  /// while the log was on: taken out of the log once it is turned off.
+  Future<void> _forgetHeard() => _logging = _logging.then((_) async {
+    try {
+      final f = File('${(await _dir()).path}${Platform.pathSeparator}duyulan.log');
+      if (!await f.exists()) return;
+      final lines = await f.readAsLines();
+      final kept = [for (final x in lines) if (!x.contains(' duydu ')) x];
+      if (kept.length != lines.length) {
+        await f.writeAsString(kept.isEmpty ? '' : '${kept.join('\n')}\n');
+      }
+    } catch (_) {}
+  });
+
   /// Starts listening (the model downloaded if it is not here yet).
   Future<void> start() async {
     _wanted = true;
+    if (!keepHeard) unawaited(_forgetHeard());
     if (_recognizer != null) return resume();
     if (state.value == WakeState.preparing) return;
     final v = Vosk.load();
@@ -231,6 +266,7 @@ class WakeWord {
     final r = _recognizer;
     if (r == null) return;
     _pieces++;
+    _recent.addPcm(pcm);
     final (heard, ended, confidence, span) = r.feed(pcm);
     final wake = phrases.any(
       (f) => isWakePhrase(
@@ -249,14 +285,34 @@ class WakeWord {
       lastHeard.value =
           '"${heard.trim()}" · $c · ${span.toStringAsFixed(1)} sn'
           '${wake ? ' → AÇILDI' : ''}';
-      if (heard.trim() != '[unk]') _log('duydu ${lastHeard.value}');
+      if (keepHeard && heard.trim() != '[unk]') {
+        unawaited(_log('duydu ${lastHeard.value}'));
+      }
     }
     if (!wake) return;
     r.reset();
     final now = DateTime.now();
     if (now.difference(_lastWake).inMilliseconds < 2000) return;
     _lastWake = now;
-    unawaited(_woken());
+    final said = _recent.last(
+      Duration(milliseconds: ((span + .4) * 1000).round().clamp(900, 4000)),
+    );
+    _recent.clear();
+    unawaited(_wakeIfMine(said));
+  }
+
+  /// The wake phrase was said: by the person taught, when only they may
+  /// wake Yankı.
+  Future<void> _wakeIfMine(Float32List said) async {
+    if (onlyMe && VoicePrint.instance.taught) {
+      final mine = await VoicePrint.instance.check(said);
+      if (mine == false) {
+        lastHeard.value = l('Başka bir ses: açılmadı.');
+        unawaited(_log('başka bir ses, açılmadı'));
+        return;
+      }
+    }
+    await _woken();
   }
 
   Future<void> _woken() async {

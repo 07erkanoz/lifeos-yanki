@@ -10,12 +10,15 @@ import 'l10n/dil.dart';
 import 'services/ai/ai_assistant.dart';
 import 'services/desktop/desktop_instance.dart';
 import 'services/desktop/global_shortcut.dart';
+import 'services/desktop/kwin_placement.dart';
 import 'services/desktop/yanki_tray.dart';
 import 'services/mcp/mcp_client.dart';
 import 'services/voice/ajan_bridge.dart';
 import 'services/voice/ajan_approval.dart';
 import 'services/voice/ajan_voice.dart' show stopWordHeard;
 import 'services/voice/folio_ajan.dart';
+import 'services/voice/speaker_guard.dart';
+import 'services/voice/voice_print.dart';
 import 'services/voice/wake_word.dart';
 import 'ui/desktop/ajan_float.dart' show ajanFloatOpen;
 import 'ui/desktop/jarvis_view.dart';
@@ -49,6 +52,14 @@ Future<void> runAjanApp(List<String> arguments) async {
     exit(1);
   }
   if (instance == null) exit(0);
+  // Asked of a Yankı that is not running: nothing to end or to read again
+  // (19.12.2026 review: `--kapan` opened the full screen).
+  // The lock goes with the process; closing the instance would wait on a
+  // request stream nobody listened to.
+  if (arguments.contains(AjanBridge.quit) ||
+      arguments.contains(AjanBridge.settings)) {
+    exit(0);
+  }
   await windowManager.ensureInitialized();
   await windowManager.setTitleBarStyle(
     TitleBarStyle.hidden,
@@ -62,21 +73,28 @@ Future<void> runAjanApp(List<String> arguments) async {
   runApp(
     AjanApp(
       instance: instance,
-      hidden: arguments.contains(AjanBridge.background),
+      hidden:
+          arguments.contains(AjanBridge.background) ||
+          arguments.contains(AjanBridge.settingsWindow),
+      settingsFirst: arguments.contains(AjanBridge.settingsWindow),
       token: AjanApp.tokenOf(arguments),
     ),
   );
 }
 
-enum _Mode { hidden, full, compact }
+enum _Mode { hidden, full, compact, settings }
 
 class AjanApp extends StatefulWidget {
   const AjanApp({
     super.key,
     required this.instance,
     this.hidden = false,
+    this.settingsFirst = false,
     this.token,
   });
+
+  /// Started for the settings window (`--ayarlar`).
+  final bool settingsFirst;
 
   final DesktopInstance instance;
 
@@ -112,7 +130,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
   late final _tray = YankiTray(
     onOpen: () => unawaited(_full(null)),
     onFloat: () => unawaited(_compact()),
-    onSettings: () => unawaited(_full(null).then((_) => _openSettings())),
+    onSettings: () => unawaited(_settingsWindow()),
     onWake: (on) => unawaited(
       ajan.saveSettings(
         ajan.settings.copyWith(on: on || ajan.settings.on, wake: on),
@@ -142,7 +160,11 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     windowManager.addListener(this);
     windowManager.setPreventClose(true);
     _requests = widget.instance.requests.listen(_heard);
-    if (!widget.hidden) {
+    if (widget.settingsFirst) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => unawaited(_settingsWindow(widget.token)),
+      );
+    } else if (!widget.hidden) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => unawaited(_full(widget.token)),
       );
@@ -177,6 +199,10 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     Dil.set(ajan.settings.language);
     unawaited(_followTray());
     final wake = WakeWord.instance;
+    wake.onlyMe = ajan.settings.onlyMe;
+    wake.keepHeard = ajan.settings.heardLog;
+    SpeakerGuard.instance.wanted = ajan.settings.onlyMe;
+    unawaited(VoicePrint.instance.load());
     if (!_wantWake) {
       if (wake.on) unawaited(wake.stop());
       return;
@@ -187,10 +213,21 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     }
   }
 
-  /// "Ajan açıl": the full screen from nothing; in a window already, the
+  /// "Merhaba Yankı": from nothing, as Settings › Ses › Açılış says (the
+  /// orb, no window at all, or the full screen); in a window already, the
   /// conversation.
   Future<void> _woken() async {
-    if (_mode == _Mode.hidden) return _full(null);
+    if (_mode == _Mode.hidden) {
+      switch (ajan.settings.opening) {
+        case 'tam':
+          return _full(null);
+        case 'kure':
+          await _compact();
+      }
+      // The orb and no window start the conversation themselves; the full
+      // screen does it when it opens (JarvisView).
+      return ajan.enterJarvis();
+    }
     if (!ajan.voice.active) await ajan.startVoice(handsFree: true);
   }
 
@@ -204,6 +241,10 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
       return;
     }
     if (args.contains(AjanBridge.background)) return;
+    if (args.contains(AjanBridge.settingsWindow)) {
+      unawaited(_settingsWindow(AjanApp.tokenOf(args)));
+      return;
+    }
     unawaited(_full(AjanApp.tokenOf(args)));
   }
 
@@ -224,6 +265,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
       final from = _mode;
       setState(() => _mode = _Mode.full);
       ajanFloatOpen.value = false;
+      unawaited(KwinPlacement.orb(false));
       await windowManager.setAlwaysOnTop(false);
       await windowManager.setSkipTaskbar(false);
       if (from == _Mode.hidden) {
@@ -275,12 +317,63 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
       );
       await windowManager.setAlwaysOnTop(true);
       await windowManager.setSkipTaskbar(true);
-      if (from == _Mode.hidden) {
+      if (from == _Mode.hidden || from == _Mode.settings) {
         await windowManager.show();
         await AjanBridge.setShown(true);
       }
+      // Wayland: what GTK cannot ask of KWin (above others, out of the
+      // task manager, top right), a KWin script does.
+      unawaited(KwinPlacement.orb(true));
     } finally {
       _switching = false;
+    }
+  }
+
+  /// Settings in a window of their own, not the full screen (19.12.2026:
+  /// "ayarlardan tam ekran olmadan da çalışabilmeli"); closing it goes back
+  /// to where Yankı was.
+  _Mode _beforeSettings = _Mode.hidden;
+
+  Future<void> _settingsWindow([String? token]) async {
+    if (_switching) return;
+    if (_mode == _Mode.full) return _openSettings();
+    if (_mode == _Mode.settings) {
+      await windowManager.focus();
+      return;
+    }
+    _switching = true;
+    try {
+      _beforeSettings = _mode;
+      setState(() => _mode = _Mode.settings);
+      ajanFloatOpen.value = false;
+      unawaited(KwinPlacement.orb(false));
+      await windowManager.setAlwaysOnTop(false);
+      await windowManager.setSkipTaskbar(false);
+      await windowManager.setSize(const Size(980, 760));
+      await windowManager.center();
+      await windowManager.show();
+      try {
+        await GlobalShortcut.channel.invokeMethod('activate', token ?? '');
+      } catch (_) {}
+      await windowManager.focus();
+      await AjanBridge.setShown(true);
+    } finally {
+      _switching = false;
+    }
+  }
+
+  Future<void> _settingsClosed() async {
+    await _settingsChanged();
+    if (_mode != _Mode.settings) return;
+    switch (_beforeSettings) {
+      case _Mode.compact:
+        // _compact returns early for its own mode only.
+        _mode = _Mode.hidden;
+        await _compact();
+      case _Mode.full:
+        await _full(null);
+      default:
+        await _hide();
     }
   }
 
@@ -308,6 +401,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     if (_mode == _Mode.hidden) return;
     setState(() => _mode = _Mode.hidden);
     ajanFloatOpen.value = false;
+    unawaited(KwinPlacement.orb(false));
     AjanApprovals.instance.cancel();
     await _brief(windowManager.hide);
     await _brief(() => windowManager.setAlwaysOnTop(false));
@@ -357,7 +451,9 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
   }
 
   @override
-  void onWindowClose() => unawaited(_hide());
+  void onWindowClose() => unawaited(
+    _mode == _Mode.settings ? _settingsClosed() : _hide(),
+  );
 
   @override
   void dispose() {
@@ -396,6 +492,10 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
           onMinimize: () => unawaited(_background()),
           onSettings: () => unawaited(_openSettings()),
           onClose: () => unawaited(_hide()),
+        ),
+        _Mode.settings => YankiSettingsPage(
+          ajan: ajan,
+          onClose: () => unawaited(_settingsClosed()),
         ),
         _Mode.compact => Align(
           alignment: Alignment.topLeft,

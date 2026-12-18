@@ -12,6 +12,9 @@ rm -rf "$stage"; mkdir -p "$stage/kurulum"
 cp -a build/linux/x64/release/bundle/. "$stage/"
 cp packaging/linux/*.desktop "$stage/kurulum/"
 cp assets/branding/lifeos_yanki.png "$stage/kurulum/tr.com.lifeos.Yanki.png"
+# The panel and the menu draw small: the icon at their sizes too (0.2.0).
+mkdir -p "$stage/kurulum/simgeler"
+cp packaging/linux/simgeler/*.png "$stage/kurulum/simgeler/"
 cp LICENSE README.md "$stage/"
 tar -C "$out" -czf "$out/LifeOS-Yanki-$ver-Linux-x64.tar.gz" LifeOS-Yanki
 ( cd "$out" && sha256sum "LifeOS-Yanki-$ver-Linux-x64.tar.gz" > "LifeOS-Yanki-$ver-Linux-x64.tar.gz.sha256" )

@@ -13,6 +13,10 @@ abstract class ToolHost {
 
   /// The tool's answer as text, as the model reads it.
   Future<String> call(String name, Map<String, Object?> args);
+
+  /// Pictures the last calls gave (a screenshot), as data URLs: for a
+  /// voice that can look at them.
+  List<String> takeImages();
   Future<void> close();
 }
 
@@ -67,6 +71,9 @@ class AjanToolHost implements ToolHost {
     }
     return jsonEncode({'durum': 'yok', 'aciklama': 'Bu adla bir araç yok.'});
   }
+
+  @override
+  List<String> takeImages() => [for (final c in _clients) ...c.takeImages()];
 
   @override
   Future<void> close() async {

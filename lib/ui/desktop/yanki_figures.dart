@@ -762,20 +762,27 @@ class DotFieldBackdrop extends CustomPainter {
   final ValueListenable<double> clock;
   final double Function()? energy;
 
-  static ui.FragmentProgram? _program;
+  /// The shader, made once from its program when it loads and used for
+  /// every frame after: a new one each frame was garbage the GPU side had
+  /// to wait on. Its uniforms are copied as each frame is recorded, so
+  /// setting them again for the next frame is safe. One for the whole
+  /// program, as the backdrop is on screen for as long as Yankı runs.
+  static ui.FragmentShader? _shader;
 
   static Future<void> load() async {
+    if (_shader != null) return;
     try {
-      _program ??= await ui.FragmentProgram.fromAsset(
+      final program = await ui.FragmentProgram.fromAsset(
         'shaders/yanki_nebula.frag',
       );
+      _shader = program.fragmentShader();
     } catch (_) {}
   }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (_program case final program?) {
-      final shader = program.fragmentShader()
+    if (_shader case final shader?) {
+      shader
         ..setFloat(0, size.width)
         ..setFloat(1, size.height)
         ..setFloat(2, clock.value)

@@ -18,6 +18,7 @@ class McpServerConfig {
     this.on = true,
     this.builtIn = false,
     this.approve = true,
+    this.allowed = const {},
   });
 
   /// Short, unique, `[a-z0-9_]`: the tools' prefix (`<id>_`) and Claude's
@@ -34,10 +35,13 @@ class McpServerConfig {
   /// Folio and LifeOS: found on this computer, never deleted (turned off).
   final bool builtIn;
 
-  /// A tool that changes anything runs only after the person's yes on
-  /// Yankı's screen. Folio guards its own writes (agenda, notes), so it
-  /// does not ask again.
+  /// A tool that changes anything runs only after the person's yes (said
+  /// or pressed). Reading tools never ask.
   final bool approve;
+
+  /// Changing tools the person allowed for good ("hep izin ver"), by their
+  /// own names: they run without asking.
+  final Set<String> allowed;
 
   /// The prefix the voice sees this server's tools under. Folio's keep
   /// their own names: the voice's rules name them (`ajanda`, `dosya_sec`).
@@ -53,6 +57,7 @@ class McpServerConfig {
     Map<String, String>? env,
     bool? on,
     bool? approve,
+    Set<String>? allowed,
   }) => McpServerConfig(
     id: id,
     name: name ?? this.name,
@@ -62,6 +67,7 @@ class McpServerConfig {
     on: on ?? this.on,
     builtIn: builtIn,
     approve: approve ?? this.approve,
+    allowed: allowed ?? this.allowed,
   );
 
   Map<String, Object?> toJson() => {
@@ -72,6 +78,7 @@ class McpServerConfig {
     if (env.isNotEmpty) 'ortam': env,
     'acik': on,
     'onay': approve,
+    if (allowed.isNotEmpty) 'izinli': allowed.toList()..sort(),
   };
 
   static McpServerConfig? fromJson(Object? json) {
@@ -90,6 +97,7 @@ class McpServerConfig {
       },
       on: json['acik'] != false,
       approve: json['onay'] != false,
+      allowed: {for (final t in (json['izinli'] as List?) ?? const []) '$t'},
     );
   }
 }
@@ -226,7 +234,6 @@ class McpServers extends ChangeNotifier {
       command: folioProgram ?? '',
       args: const ['--mcp', '--dis'],
       builtIn: true,
-      approve: false,
     ),
     if (which('lifeos') case final lifeos?)
       McpServerConfig(
@@ -246,8 +253,15 @@ class McpServers extends ChangeNotifier {
       if (json is Map) kept = json;
     } catch (_) {}
     final builtInOn = (kept['yerlesik'] as Map?) ?? const {};
+    final builtInAllowed = (kept['yerlesik_izinli'] as Map?) ?? const {};
     _servers = [
-      for (final b in _builtIns()) b.copyWith(on: builtInOn[b.id] != false),
+      for (final b in _builtIns())
+        b.copyWith(
+          on: builtInOn[b.id] != false,
+          allowed: {
+            for (final t in (builtInAllowed[b.id] as List?) ?? const []) '$t',
+          },
+        ),
       for (final s in (kept['sunucular'] as List?) ?? const [])
         if (McpServerConfig.fromJson(s) case final c?)
           if (c.id != folioId && c.id != lifeosId) c,
@@ -266,6 +280,10 @@ class McpServers extends ChangeNotifier {
         'yerlesik': {
           for (final s in _servers)
             if (s.builtIn) s.id: s.on,
+        },
+        'yerlesik_izinli': {
+          for (final s in _servers)
+            if (s.builtIn && s.allowed.isNotEmpty) s.id: s.allowed.toList(),
         },
         'sunucular': [
           for (final s in _servers)
@@ -298,6 +316,26 @@ class McpServers extends ChangeNotifier {
     _servers = [
       for (final s in _servers)
         if (s.id != id || s.builtIn) s,
+    ];
+    await _save();
+  }
+
+  /// Whether [tool] of [server] runs without asking: as it was when the
+  /// conversation began, or allowed since ("hep izin ver" on an ask).
+  bool isAllowed(McpServerConfig server, String tool) =>
+      server.allowed.contains(tool) ||
+      _servers.any((s) => s.id == server.id && s.allowed.contains(tool));
+
+  /// [tool] of server [id] allowed for good (or no longer, [on] false).
+  Future<void> setAllowed(String id, String tool, bool on) async {
+    await load();
+    _servers = [
+      for (final s in _servers)
+        s.id == id
+            ? s.copyWith(
+                allowed: on ? {...s.allowed, tool} : ({...s.allowed}..remove(tool)),
+              )
+            : s,
     ];
     await _save();
   }

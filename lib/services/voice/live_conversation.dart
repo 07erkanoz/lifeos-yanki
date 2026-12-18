@@ -10,6 +10,8 @@ import 'live_audio.dart';
 import 'live_session.dart';
 import 'live_tools.dart';
 import 'live_usage.dart';
+import 'ajan_approval.dart';
+import 'speaker_guard.dart';
 import 'speech_gate.dart';
 
 enum LiveState {
@@ -223,10 +225,13 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   LiveSession? _session;
   SpeechGate? _gate;
+
+  /// Silero for [SpeakerGuard]: a detector of its own, apart from [_gate]'s.
+  SpeechDetector? _guardDetector;
   bool _handsFree = false;
   bool _renewing = false;
   int _sameSession = 0;
-  int _working = 0;
+  final _working = WorkCount();
   bool _replying = false;
   final _waitingSound = <Uint8List>[];
   DateTime _lastActivity = DateTime.now();
@@ -234,6 +239,14 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   @override
   bool get active => _state != LiveState.off;
+
+  /// Tool calls still at work, for the tests.
+  @visibleForTesting
+  int get workingForTest => _working.value;
+
+  /// Live asking for tools, for the tests.
+  @visibleForTesting
+  void toolsForTest(LiveSession s, List<LiveToolCall> calls) => _tools(s, calls);
 
   void _set(LiveState s) {
     if (_state == s) return;
@@ -257,6 +270,12 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       } else {
         await _openSession();
       }
+      final guard = SpeakerGuard.instance;
+      if (guard.active) {
+        _guardDetector ??= await _detector();
+        guard.detector = _guardDetector;
+      }
+      guard.reset();
       await microphone.open(_fromMicrophone);
       _clock = Timer.periodic(const Duration(milliseconds: 250), (_) => tick());
     } catch (e) {
@@ -301,7 +320,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     await s?.close();
     _endTurn();
     _replying = false;
-    _working = 0;
+    _working.reset();
     _waitingSound.clear();
     _set(LiveState.off);
   }
@@ -310,6 +329,9 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   void dispose() {
     unawaited(stop());
     _gate?.dispose();
+    SpeakerGuard.instance.detector = null;
+    _guardDetector?.dispose();
+    _guardDetector = null;
     super.dispose();
   }
 
@@ -408,7 +430,9 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       _buffer(pcm);
       return;
     }
-    s.sendAudio(pcm);
+    // Only the person's voice, when Yankı is to answer them alone: another
+    // voice's speech never reaches Live.
+    SpeakerGuard.instance.take(pcm, (p) => _session?.sendAudio(p));
   }
 
   // About four seconds while a session is being opened.
@@ -456,6 +480,10 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   }
 
   void _turnComplete(LiveSession s) {
+    // An open ask answered in the person's own words ("evet", "vazgeç"):
+    // only what reached Live, so only the person's voice when
+    // [SpeakerGuard] is on.
+    AjanApprovals.instance.heard(_heardLine?.text ?? '');
     if (isStopCommand(_heardLine?.text ?? '')) {
       _endTurn();
       unawaited(stop());
@@ -479,7 +507,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       unawaited(stop());
       return;
     }
-    if (_working == 0) unawaited(_renew());
+    if (!_working.any) unawaited(_renew());
   }
 
   /// The next question's session, opened while this answer is heard.
@@ -525,7 +553,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     if (!identical(s, _session)) return;
     _session = null;
     _endTurn();
-    _working = 0;
+    _working.reset();
     if (_handsFree) {
       _gate?.reset();
       _set(LiveState.waiting);
@@ -543,7 +571,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         )
         .text;
     for (final c in calls) {
-      _working++;
+      final generation = _working.begin();
       steps.add(c.name);
       _set(LiveState.working);
       tools
@@ -558,7 +586,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
             }
           })
           .whenComplete(() {
-            _working--;
+            _working.end(generation);
             notifyListeners();
           });
     }
@@ -569,7 +597,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   void tick() {
     if (_session == null) return;
     final now = DateTime.now();
-    final s = _working > 0
+    final s = _working.any
         ? LiveState.working
         : speaker.playing
         ? LiveState.speaking

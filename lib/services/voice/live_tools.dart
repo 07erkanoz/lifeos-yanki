@@ -234,7 +234,11 @@ class FolioLiveTools implements LiveToolBox {
     if (!all.containsKey(name)) {
       return {'hata': 'böyle bir araç yok; önce $findTool ile ara'};
     }
-    return _shorten(name, await _ready!.call(name, args), question);
+    final out = await _ready!.call(name, args);
+    // Live's tool answers are text: a screenshot is read through the
+    // element list beside it, its picture let go.
+    _ready!.takeImages();
+    return _shorten(name, out, question);
   }
 
   static String _fold(String s) => s
@@ -249,6 +253,13 @@ class FolioLiveTools implements LiveToolBox {
 
   static String _cut(String s, int n) =>
       s.length > n ? '${s.substring(0, n)}…' : s;
+
+  /// A long answer the summary failed for: its start, at most 4000
+  /// characters. Texts between [_summaryOver] and 4000 are given whole;
+  /// a fixed cut threw for them (RangeError).
+  static String unsummarized(String text) => text.length <= 4000
+      ? text
+      : '${text.substring(0, 4000)}\n…[kısaltıldı]';
 
   static Map<String, String> _parameters(Map<String, Object?> t) {
     final schema = (t['inputSchema'] as Map?) ?? const {};
@@ -347,7 +358,9 @@ class FolioLiveTools implements LiveToolBox {
     while (_promoted.length > _mostPromoted) {
       _promoted.remove(_promoted.first);
     }
-    return _shorten(name, await _ready!.call(name, given), question);
+    final out = await _ready!.call(name, given);
+    _ready!.takeImages();
+    return _shorten(name, out, question);
   }
 
   String _keep(String title, String text) {
@@ -391,7 +404,7 @@ class FolioLiveTools implements LiveToolBox {
       };
     } catch (_) {
       return {
-        'sonuc': '${text.substring(0, 4000)}\n…[kısaltıldı]',
+        'sonuc': unsummarized(text),
         'metin_id': id,
       };
     }

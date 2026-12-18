@@ -30,6 +30,31 @@ abstract class AjanVoice implements Listenable {
   Future<void> send(String text);
 }
 
+/// Tool calls at work in a voice conversation. A session's end forgets
+/// them ([reset]); a call from before it that ends later must not count
+/// down the new session's, which once went below zero and kept the state
+/// wrong. Each [begin] gives the generation to hand back to [end].
+class WorkCount {
+  int _count = 0, _generation = 0;
+
+  int get value => _count;
+  bool get any => _count > 0;
+
+  int begin() {
+    _count++;
+    return _generation;
+  }
+
+  void end(int generation) {
+    if (generation == _generation && _count > 0) _count--;
+  }
+
+  void reset() {
+    _count = 0;
+    _generation++;
+  }
+}
+
 /// The lawyer telling Folio Ajan to stop: a short utterance with one of
 /// these words ("kapan", "sus", "yeter", "konuşmayı bitir"…). Heard on this
 /// computer from the transcript, so the conversation ends at once, without

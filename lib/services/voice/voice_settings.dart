@@ -31,7 +31,26 @@ class VoiceSettings {
     this.language = 'sistem',
     this.claudeModel = '',
     this.claudeEffort = 'medium',
+    this.opening = 'kure',
+    this.onlyMe = false,
+    this.heardLog = false,
   });
+
+  /// How "Merhaba Yankı" opens Yankı: 'kure' (the floating orb, 19.12.2026
+  /// default: the full screen is no longer needed to talk or approve),
+  /// 'sessiz' (no window: the tray, notifications and the voice) or 'tam'
+  /// (the full screen).
+  final String opening;
+  static const openings = ['kure', 'sessiz', 'tam'];
+
+  /// Yankı answers only the voice taught to it (Settings › Ses › Sesimi
+  /// tanıt): the wake word, the conversation and a spoken yes.
+  final bool onlyMe;
+
+  /// The wake word's log keeps what it heard word by word (to see why a
+  /// wake did not come). Off, it keeps only what it did, never others'
+  /// words in the room.
+  final bool heardLog;
 
   /// Claude Code's model for the heavy work ('opus', 'sonnet'…); its own
   /// default when empty. And how hard it thinks (low … max).
@@ -91,6 +110,9 @@ class VoiceSettings {
           language: '${json['dil'] ?? 'sistem'}',
           claudeModel: '${json['claude_model'] ?? ''}',
           claudeEffort: '${json['claude_efor'] ?? 'medium'}',
+          opening: openings.contains(json['acilis']) ? '${json['acilis']}' : 'kure',
+          onlyMe: json['yalniz_ben'] == true,
+          heardLog: json['duyulanlari_yaz'] == true,
         )
       : const VoiceSettings();
 
@@ -110,6 +132,9 @@ class VoiceSettings {
     'dil': language,
     'claude_model': claudeModel,
     'claude_efor': claudeEffort,
+    'acilis': opening,
+    'yalniz_ben': onlyMe,
+    'duyulanlari_yaz': heardLog,
   };
 
   VoiceSettings copyWith({
@@ -128,6 +153,9 @@ class VoiceSettings {
     String? language,
     String? claudeModel,
     String? claudeEffort,
+    String? opening,
+    bool? onlyMe,
+    bool? heardLog,
   }) => VoiceSettings(
     on: on ?? this.on,
     headphones: headphones ?? this.headphones,
@@ -144,6 +172,9 @@ class VoiceSettings {
     language: language ?? this.language,
     claudeModel: claudeModel ?? this.claudeModel,
     claudeEffort: claudeEffort ?? this.claudeEffort,
+    opening: opening ?? this.opening,
+    onlyMe: onlyMe ?? this.onlyMe,
+    heardLog: heardLog ?? this.heardLog,
   );
 
   static Future<File> Function() file = () async =>

@@ -1,6 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
+import '../../services/voice/voice_print.dart';
 import '../../services/voice/voice_settings.dart';
+import 'voice_print_dialog.dart';
 import '../../services/voice/codex_conversation.dart';
 import '../../services/desktop/autostart.dart';
 
@@ -24,8 +28,12 @@ const _text = Color(0xFFE6F0FF);
 /// Yankı's settings: the voice, the wake word, the look, the keys, and the
 /// MCP servers its voice and Claude have.
 class YankiSettingsPage extends StatefulWidget {
-  const YankiSettingsPage({super.key, required this.ajan});
+  const YankiSettingsPage({super.key, required this.ajan, this.onClose});
   final FolioAjan ajan;
+
+  /// In a window of its own (not pushed over the full screen): its close
+  /// button.
+  final VoidCallback? onClose;
 
   @override
   State<YankiSettingsPage> createState() => _YankiSettingsPageState();
@@ -39,6 +47,11 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
   List<AiStatus>? _programs;
   final _probes = <String, (int, String?)?>{};
   bool? _autostart;
+
+  /// LifeOS's computer control (`lifeos ekran denetim`), as LifeOS says;
+  /// null while asked, or when this LifeOS has no such command.
+  bool? _screen;
+  String? _screenError;
   CodexCatalog? _catalog;
   String? _catalogError;
   String? _sampling;
@@ -49,6 +62,8 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     ajan.addListener(_changed);
     Dil.current.addListener(_changed);
     McpServers.instance.addListener(_changed);
+    VoicePrint.instance.addListener(_changed);
+    unawaited(VoicePrint.instance.load());
     _city.text = ajan.settings.city;
     unawaited(McpServers.instance.load(again: true));
     unawaited(() async {
@@ -60,6 +75,7 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
       if (mounted) setState(() => _autostart = on);
     }());
     unawaited(_loadCatalog());
+    unawaited(_readScreen());
     unawaited(() async {
       final s = await AiAssistant.statuses();
       if (mounted) setState(() => _programs = s);
@@ -71,6 +87,9 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     ajan.removeListener(_changed);
     Dil.current.removeListener(_changed);
     McpServers.instance.removeListener(_changed);
+    VoicePrint.instance.removeListener(_changed);
+    // A city typed and left without Enter is kept, not lost.
+    _saveCity();
     _city.dispose();
     _gemini.dispose();
     super.dispose();
@@ -79,6 +98,74 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
   void _changed() {
     if (mounted) setState(() {});
   }
+
+  void _saveCity() {
+    final city = _city.text.trim();
+    if (city != ajan.settings.city) {
+      unawaited(ajan.saveSettings(ajan.settings.copyWith(city: city)));
+    }
+  }
+
+  Future<void> _saveGemini() async {
+    final v = _gemini.text.trim();
+    if (v.isEmpty) return;
+    final ok = await GroqChat.setKey(ApiService.gemini, v);
+    _gemini.clear();
+    if (!mounted) return;
+    setState(() => _geminiKept = ok);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok ? l('Gemini anahtarı kaydedildi.') : l('Anahtar kaydedilemedi.'),
+        ),
+      ),
+    );
+  }
+
+  /// The switch asks LifeOS itself: GUI and CLI go through one layer.
+  Future<void> _readScreen() async {
+    final lifeos = McpServers.which('lifeos');
+    if (lifeos == null) return;
+    try {
+      final r = await Process.run(lifeos, ['ekran', 'denetim', '--json']);
+      final json = r.exitCode == 0 ? jsonDecode('${r.stdout}') : null;
+      if (mounted && json is Map) setState(() => _screen = json['on'] == true);
+    } catch (_) {}
+  }
+
+  Future<void> _setScreen(bool on) async {
+    final lifeos = McpServers.which('lifeos');
+    if (lifeos == null) return;
+    final r = await Process.run(lifeos, [
+      'ekran',
+      'denetim',
+      on ? 'aç' : 'kapat',
+    ]);
+    if (!mounted) return;
+    setState(
+      () => _screenError = r.exitCode == 0
+          ? null
+          : '${r.stderr}'.trim().isEmpty
+          ? '${r.stdout}'.trim()
+          : '${r.stderr}'.trim(),
+    );
+    await _readScreen();
+  }
+
+  /// "Yalnız benim sesim" on: taught first when it was not.
+  Future<void> _onlyMe(bool on) async {
+    if (on && !VoicePrint.instance.taught) {
+      final taught = await VoicePrintDialog.show(context);
+      if (taught != true) return;
+    }
+    await ajan.saveSettings(ajan.settings.copyWith(onlyMe: on));
+  }
+
+  static String _openingName(String o) => switch (o) {
+    'kure' => l('Küre (her zaman üstte)'),
+    'sessiz' => l('Penceresiz (tepsi ve bildirim)'),
+    _ => l('Tam ekran'),
+  };
 
   /// Codex's models and voices, asked of Codex itself.
   Future<void> _loadCatalog() async {
@@ -279,6 +366,13 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
         appBar: AppBar(
           backgroundColor: _ground,
           title: Text(l('Yankı · Ayarlar')),
+          leading: widget.onClose == null
+              ? null
+              : IconButton(
+                  tooltip: l('Kapat'),
+                  onPressed: widget.onClose,
+                  icon: const Icon(Icons.close_rounded),
+                ),
         ),
         body: ListView(
           padding: const EdgeInsets.fromLTRB(32, 8, 32, 48),
@@ -323,6 +417,74 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                 s.wake,
                 (v) => ajan.saveSettings(s.copyWith(wake: v)),
               ),
+              _row(
+                l('Açılış'),
+                l(
+                  '“Merhaba Yankı” denince Yankı nasıl açılsın. Küre ve '
+                  'penceresizde de konuşma, onay ve cevaplar çalışır.',
+                ),
+                _choice(s.opening, {
+                  for (final o in VoiceSettings.openings) o: _openingName(o),
+                }, (v) => ajan.saveSettings(s.copyWith(opening: v))),
+              ),
+              _switch(
+                l('Yalnız benim sesim'),
+                VoicePrint.instance.taught
+                    ? l(
+                        'Yankı yalnız tanıttığınız sese cevap verir: başka '
+                        'birinin sözü, televizyon ya da hoparlördeki görüşme '
+                        'yok sayılır ve onların “evet”i onay sayılmaz. Bir '
+                        'kilit değildir; kaydınız ya da çok benzer bir ses '
+                        'geçebilir.',
+                      )
+                    : l(
+                        'Önce sesinizi tanıtın: dört kısa cümle okursunuz, '
+                        'yalnız sesinizin izi bu bilgisayarda kalır.',
+                      ),
+                s.onlyMe && VoicePrint.instance.taught,
+                (v) => unawaited(_onlyMe(v)),
+              ),
+              _row(
+                l('Ses izi'),
+                VoicePrint.instance.taught
+                    ? l('Tanıtıldı. Sesiniz değiştiyse yeniden tanıtın.')
+                    : l('Henüz tanıtılmadı.'),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (VoicePrint.instance.taught)
+                      TextButton(
+                        onPressed: () async {
+                          await ajan.saveSettings(
+                            ajan.settings.copyWith(onlyMe: false),
+                          );
+                          await VoicePrint.instance.forget();
+                        },
+                        child: Text(l('Unut')),
+                      ),
+                    FilledButton.tonal(
+                      onPressed: ajan.voice.active
+                          ? null
+                          : () => unawaited(VoicePrintDialog.show(context)),
+                      child: Text(
+                        VoicePrint.instance.taught
+                            ? l('Yeniden tanıt')
+                            : l('Sesimi tanıt'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              _switch(
+                l('Duyulanları günlüğe yaz'),
+                l(
+                  'Uyandırma sözü neden tutmuyor, anlamak için duyulan '
+                  'sözcükler vosk/duyulan.log dosyasına yazılır. Kapalıyken '
+                  'odadaki konuşmalar hiçbir yere yazılmaz.',
+                ),
+                s.heardLog,
+                (v) => ajan.saveSettings(s.copyWith(heardLog: v)),
+              ),
               _switch(
                 l('Sesle kapat'),
                 l(
@@ -363,17 +525,8 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                   child: TextField(
                     controller: _city,
                     decoration: const InputDecoration(isDense: true),
-                    onSubmitted: (v) =>
-                        ajan.saveSettings(s.copyWith(city: v.trim())),
-                    onTapOutside: (_) {
-                      if (_city.text.trim() != s.city) {
-                        unawaited(
-                          ajan.saveSettings(
-                            s.copyWith(city: _city.text.trim()),
-                          ),
-                        );
-                      }
-                    },
+                    onSubmitted: (_) => _saveCity(),
+                    onTapOutside: (_) => _saveCity(),
                   ),
                 ),
               ),
@@ -401,6 +554,21 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                 },
               ),
             ]),
+            if (_screen != null)
+              _section(l('Bilgisayar'), [
+                _switch(
+                  l('Bilgisayarı yönetsin'),
+                  _screenError ??
+                      l(
+                        'Yankı ekranı görür, tıklar, yazar ve uygulama açar '
+                        '(LifeOS’un bilgisayar kontrolü). Bir konuşmada ilk '
+                        'ekran işinden önce bir kez onayınızı ister; Plasma da '
+                        'ilk kullanımda ekranı paylaşma izni sorar.',
+                      ),
+                  _screen!,
+                  (v) => unawaited(_setScreen(v)),
+                ),
+              ]),
             _section(l('Modeller'), _models(s)),
             _section(l('Programlar'), [
               for (final p in _programs ?? const <AiStatus>[])
@@ -440,22 +608,29 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                         'Codex yoksa ses Gemini Live ile konuşur; anahtar '
                         'masaüstünün anahtarlığında saklanır.',
                       ),
-                SizedBox(
-                  width: 300,
-                  child: TextField(
-                    controller: _gemini,
-                    obscureText: true,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: _geminiKept ? l('•••••••• (kayıtlı)') : 'AIza…',
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 300,
+                      child: TextField(
+                        controller: _gemini,
+                        obscureText: true,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: _geminiKept
+                              ? l('•••••••• (kayıtlı)')
+                              : 'AIza…',
+                        ),
+                        onSubmitted: (_) => unawaited(_saveGemini()),
+                      ),
                     ),
-                    onSubmitted: (v) async {
-                      final ok = await GroqChat.setKey(ApiService.gemini, v);
-                      _gemini.clear();
-                      if (!mounted) return;
-                      setState(() => _geminiKept = ok && v.trim().isNotEmpty);
-                    },
-                  ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonal(
+                      onPressed: () => unawaited(_saveGemini()),
+                      child: Text(l('Kaydet')),
+                    ),
+                  ],
                 ),
               ),
             ]),
@@ -479,9 +654,11 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
               ),
               note: l(
                 'Yankı’nın sesi ve Claude bu sunucuların araçlarını '
-                'kullanır. Değişiklik yapan bir araç, “onay iste” açıksa, '
-                'çalışmadan önce ekranda onayını ister. Claude yalnız '
-                'okuyan araçları kullanabilir.',
+                'kullanır. Okuyan araçlar hiç onay istemez. Değişiklik yapan '
+                'bir araç, “onay iste” açıksa, önce onayınızı ister: “evet” '
+                'demeniz ya da ekranda, kürede veya bildirimde seçmeniz '
+                'yeter. “Hep izin ver” dediğiniz araçlar burada listelenir. '
+                'Claude yalnız okuyan araçları kullanabilir.',
               ),
             ),
           ],
@@ -538,6 +715,31 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                   ),
                   overflow: TextOverflow.ellipsis,
                 ),
+                if (m.allowed.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        Text(
+                          l('Sormadan:'),
+                          style: const TextStyle(fontSize: 12, color: _muted),
+                        ),
+                        for (final t in m.allowed.toList()..sort())
+                          InputChip(
+                            label: Text(
+                              t,
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            tooltip: l('Yeniden onay iste'),
+                            onDeleted: () =>
+                                McpServers.instance.setAllowed(m.id, t, false),
+                          ),
+                      ],
+                    ),
+                  ),
                 if (said != null || probing)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
@@ -757,7 +959,15 @@ class _ServerDialogState extends State<_ServerDialog> {
       }
     }
     if (b.isNotEmpty || any) out.add(b.toString());
-    return out;
+    // No shell runs the command: "~/Belgeler" is made the home folder here,
+    // as a shell would.
+    final home = Platform.environment['HOME'] ?? '';
+    return [
+      for (final w in out)
+        home.isNotEmpty && (w == '~' || w.startsWith('~/'))
+            ? '$home${w.substring(1)}'
+            : w,
+    ];
   }
 
   void _save() {
@@ -793,6 +1003,7 @@ class _ServerDialogState extends State<_ServerDialog> {
         env: env,
         on: widget.server?.on ?? true,
         approve: _approve,
+        allowed: widget.server?.allowed ?? const {},
       ),
     );
   }
