@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_yanki/services/mcp/mcp_client.dart';
 import 'package:lifeos_yanki/services/mcp/mcp_servers.dart';
+import 'package:lifeos_yanki/services/voice/live_tools.dart';
 
 /// Talks to the MCP servers on this computer, where they are installed
 /// (`YANKI_MCP=1 flutter test test/mcp_probe_test.dart`).
@@ -111,6 +112,49 @@ void main() {
     final change = await c.call('lifeos_app_install', {'id': 'arch:vlc'});
     expect(asked, ['app_install']);
     expect(change, contains('onaylanmadi'));
+    c.close();
+  });
+  // LifeOS's own apps (lifeos 21.12.2026): the voice's core names are the
+  // server's, a reading one runs without an ask, a send asks first and,
+  // refused, sends nothing.
+  test('LifeOS apps: core names exist, a send asks first', () async {
+    final lifeos =
+        Platform.environment['YANKI_LIFEOS'] ?? McpServers.which('lifeos');
+    if (!live || lifeos == null) return;
+    final asked = <String>[];
+    final c = McpClient(
+      McpServerConfig(
+        id: 'lifeos',
+        name: 'LifeOS Linux',
+        command: lifeos,
+        args: const ['mcp', 'sun'],
+        builtIn: true,
+      ),
+      approve: (title, detail, {server, tool}) async {
+        asked.add('$tool|$title');
+        return false;
+      },
+    );
+    final names = {for (final t in await c.declarations()) '${t['name']}'};
+    if (!names.contains('lifeos_agenda')) {
+      c.close();
+      return; // a lifeos before its apps' tools
+    }
+    for (final name in FolioLiveTools.lifeosCore) {
+      final gated = name.contains('_phone_') || name.contains('_chat_');
+      if (!gated) expect(names, contains(name));
+    }
+    final agenda = await c.call('lifeos_agenda', {'days': 1});
+    expect(asked, isEmpty);
+    expect(agenda, isNot(contains('onay')));
+    if (names.contains('lifeos_phone_sms')) {
+      final sent = await c.call('lifeos_phone_sms', {
+        'number': '000',
+        'text': 'deneme',
+      });
+      expect(asked, ['phone_sms|LifeOS Linux · SMS gönder']);
+      expect(sent, contains('onaylanmadi'));
+    }
     c.close();
   });
   test('an added server (a command that is not MCP) fails cleanly', () async {

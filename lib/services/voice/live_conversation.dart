@@ -96,11 +96,21 @@ String ajanWrites() =>
     'ile başlayan araçlar LifeOS Linux’undur: bilgisayarın kendisi '
     '(sorunlar, e-imza kartı ve okuyucusu, yazıcı, servisler) ve '
     '~/.ssh/config’teki sunucular; bilgisayar ve sunucu sorularında onlara '
-    'bak. Başka önekli araçlar kullanıcının eklediği MCP sunucularınındır; '
-    'açıklamalarındaki işler için kullan. Değişiklik yapan araçlar ekranda '
-    'kullanıcının onayını ister: önce ne yapacağını söyle, aracı çağır, '
-    'ekrandaki Onayla düğmesine basılmasını bekle; onaylanmazsa ısrar etme. '
-    'Hiçbir şeyi kendiliğinden silme ya da dışarı gönderme.';
+    'bak. Bu bilgisayarın LifeOS uygulamaları da onlardadır: ajanda '
+    '(lifeos_agenda, lifeos_agenda_add; Folio’nun ajanda araçları yoksa '
+    'ajanda soruları bunlarladır), Bluetooth’la bağlı telefon '
+    '(lifeos_phone_: arama, çalan aramayı cevaplama ya da kapatma, SMS okuma '
+    've gönderme, rehber), LifeOS İleti (lifeos_chat_), yakındaki cihazlar '
+    '(“telefonumu bul” denince lifeos_nearby_ring), televizyon '
+    '(lifeos_cast_, lifeos_tv_) ve depremler (lifeos_earthquakes). SMS ya da '
+    'ileti göndermeden önce alıcıyı ve metni, aramadan önce kimi '
+    'arayacağını söyle; numarayı rehberden bul, tahmin etme. Okuduğun '
+    'mesajları gereğinden uzun okuma. Başka önekli araçlar kullanıcının '
+    'eklediği MCP sunucularınındır; açıklamalarındaki işler için kullan. '
+    'Değişiklik yapan araçlar kullanıcının onayını ister: önce ne yapacağını '
+    'söyle, aracı çağır, kullanıcının “evet” demesini ya da Onayla’ya '
+    'basmasını bekle; onaylanmazsa ısrar etme. Hiçbir şeyi kendiliğinden '
+    'silme ya da dışarı gönderme.';
 
 /// Not only a tool reader: a general assistant.
 String ajanWorld() =>
@@ -247,7 +257,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   /// Live asking for tools, for the tests.
   @visibleForTesting
-  void toolsForTest(LiveSession s, List<LiveToolCall> calls) => _tools(s, calls);
+  void toolsForTest(LiveSession s, List<LiveToolCall> calls) =>
+      _tools(s, calls);
 
   void _set(LiveState s) {
     if (_state == s) return;

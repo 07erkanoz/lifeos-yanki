@@ -78,6 +78,22 @@ class FolioLiveTools implements LiveToolBox {
     'ajanda_ekle',
     'not_ekle',
     ...AjanGeneralTools.names,
+    ...lifeosCore,
+  };
+
+  /// LifeOS's own apps (`lifeos mcp sun`, 21.12.2026) a voice is asked for
+  /// most: the agenda without Folio, the phone, İleti, "telefonumu bul".
+  /// The rest of them (TV, the cast, files to a nearby device…) are found
+  /// with [findTool]. Declared only when the LifeOS server lists them.
+  static const lifeosCore = {
+    'lifeos_agenda',
+    'lifeos_agenda_add',
+    'lifeos_phone_dial',
+    'lifeos_phone_call_control',
+    'lifeos_phone_messages',
+    'lifeos_phone_sms',
+    'lifeos_chat_write',
+    'lifeos_nearby_ring',
   };
 
   /// Put before the lawyer in the AI panel: there is no panel here.
@@ -257,9 +273,8 @@ class FolioLiveTools implements LiveToolBox {
   /// A long answer the summary failed for: its start, at most 4000
   /// characters. Texts between [_summaryOver] and 4000 are given whole;
   /// a fixed cut threw for them (RangeError).
-  static String unsummarized(String text) => text.length <= 4000
-      ? text
-      : '${text.substring(0, 4000)}\n…[kısaltıldı]';
+  static String unsummarized(String text) =>
+      text.length <= 4000 ? text : '${text.substring(0, 4000)}\n…[kısaltıldı]';
 
   static Map<String, String> _parameters(Map<String, Object?> t) {
     final schema = (t['inputSchema'] as Map?) ?? const {};
@@ -403,10 +418,7 @@ class FolioLiveTools implements LiveToolBox {
             'Özette olmayanı tahmin etme.',
       };
     } catch (_) {
-      return {
-        'sonuc': unsummarized(text),
-        'metin_id': id,
-      };
+      return {'sonuc': unsummarized(text), 'metin_id': id};
     }
   }
 
