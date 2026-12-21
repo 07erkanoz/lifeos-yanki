@@ -2,7 +2,7 @@ name: lifeos_yanki
 description: "LifeOS Yankı — LifeOS'un sesli ajanı (Linux)"
 publish_to: 'none'
 
-version: 0.2.0+6
+version: 0.2.1+7
 
 environment:
   sdk: ^3.13.2
