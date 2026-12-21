@@ -37,7 +37,12 @@ class AjanApprovalAsk {
 /// - "hep izin ver": the tool runs without asking from then on
 ///   ([McpServers.setAllowed]; taken back in Settings › MCP sunucuları).
 class AjanApprovals extends ChangeNotifier {
-  AjanApprovals._();
+  AjanApprovals._() : _save = McpServers.instance.setAllowed;
+
+  @visibleForTesting
+  AjanApprovals.forTest(this._save);
+
+  final Future<void> Function(String, String, bool) _save;
   static final instance = AjanApprovals._();
 
   /// How long an unanswered ask waits before it counts as no.
@@ -75,22 +80,20 @@ class AjanApprovals extends ChangeNotifier {
     }
   }
 
-  void approve() => _end(true);
-  void cancel() => _end(false);
+  void approve(AjanApprovalAsk ask) => _end(ask, true);
+  void cancel([AjanApprovalAsk? ask]) => _end(ask ?? asking, false);
 
   /// Yes, and never ask about this tool again.
-  Future<void> allowAlways() async {
-    final ask = asking;
-    if (ask == null) return;
+  Future<void> allowAlways(AjanApprovalAsk ask) async {
+    if (!identical(asking, ask)) return;
     if (ask.canAllowAlways) {
-      await McpServers.instance.setAllowed(ask.server!, ask.tool!, true);
+      await _save(ask.server!, ask.tool!, true);
     }
-    _end(true);
+    _end(ask, true);
   }
 
-  void _end(bool ok) {
-    final ask = asking;
-    if (ask == null) return;
+  void _end(AjanApprovalAsk? ask, bool ok) {
+    if (ask == null || !identical(asking, ask)) return;
     asking = null;
     if (!ask._done.isCompleted) ask._done.complete(ok);
     notifyListeners();
@@ -98,14 +101,14 @@ class AjanApprovals extends ChangeNotifier {
 
   /// What the person said while an ask is open: a yes or a no in it ends
   /// the ask. True when it was taken as the answer.
-  bool heard(String said) {
-    if (asking == null) return false;
+  bool heard(String said, AjanApprovalAsk? ask) {
+    if (ask == null || !identical(asking, ask)) return false;
     switch (answerIn(said)) {
       case true:
-        approve();
+        approve(ask);
         return true;
       case false:
-        cancel();
+        cancel(ask);
         return true;
       case null:
         return false;
@@ -115,29 +118,30 @@ class AjanApprovals extends ChangeNotifier {
   static const _yes = {
     'evet', 'onayla', 'onaylıyorum', 'onay', 'tamam', 'olur', 'yap',
     'yes', 'yeah', 'approve', 'confirm', 'okay', 'ok', 'sure',
+    'evet onaylıyorum', 'evet onayla', 'evet yap', 'tamam yap',
+    'yes approve', 'yes confirm', 'yes please', 'go ahead',
   };
   static const _no = {
     'hayır', 'vazgeç', 'iptal', 'yapma', 'dur', 'istemiyorum', 'olmaz',
     'no', 'cancel', 'stop', "don't", 'nope',
   };
 
-  /// A short answer's yes (true) or no (false); null when it is neither or
-  /// both ("evet ama yapma"), or too long to be an answer.
+  /// Only a complete, explicit affirmative phrase can grant permission.
   @visibleForTesting
   static bool? answerIn(String said) {
     final words = said
         .replaceAll('İ', 'i')
         .replaceAll('I', 'ı')
         .toLowerCase()
-        .replaceAll(RegExp(r"[^\p{L}' ]", unicode: true), ' ')
+        .replaceAll(RegExp(r"[.,!…\s]+"), ' ')
         .split(RegExp(r'\s+'))
         .where((w) => w.isNotEmpty)
         .toList();
     if (words.isEmpty || words.length > 6) return null;
+    if (_yes.contains(words.join(' '))) return true;
     final yes = words.any(_yes.contains);
     final no = words.any(_no.contains);
-    if (yes == no) return null;
-    return yes;
+    return no && !yes ? false : null;
   }
 
   /// No window open: the ask as a desktop notification with its buttons
@@ -162,11 +166,11 @@ class AjanApprovals extends ChangeNotifier {
       if (!identical(asking, ask)) return;
       switch (out.trim()) {
         case 'evet':
-          approve();
+          approve(ask);
         case 'hep':
-          await allowAlways();
+          await allowAlways(ask);
         case 'hayir':
-          cancel();
+          cancel(ask);
       }
     } catch (_) {
       // No notify-send: the ask is still answered by voice.

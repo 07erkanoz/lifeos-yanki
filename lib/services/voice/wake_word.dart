@@ -304,11 +304,13 @@ class WakeWord {
   /// The wake phrase was said: by the person taught, when only they may
   /// wake Yankı.
   Future<void> _wakeIfMine(Float32List said) async {
-    if (onlyMe && VoicePrint.instance.taught) {
+    if (onlyMe) {
       final mine = await VoicePrint.instance.check(said);
-      if (mine == false) {
-        lastHeard.value = l('Başka bir ses: açılmadı.');
-        unawaited(_log('başka bir ses, açılmadı'));
+      if (mine != true) {
+        lastHeard.value = mine == null
+            ? l('Ses doğrulanamadı. Ayarlar’dan ses izinizi kontrol edin.')
+            : l('Başka bir ses: açılmadı.');
+        unawaited(_log(lastHeard.value));
         return;
       }
     }

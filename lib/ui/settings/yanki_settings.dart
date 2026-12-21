@@ -441,13 +441,15 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                         'Önce sesinizi tanıtın: dört kısa cümle okursunuz, '
                         'yalnız sesinizin izi bu bilgisayarda kalır.',
                       ),
-                s.onlyMe && VoicePrint.instance.taught,
+                s.onlyMe,
                 (v) => unawaited(_onlyMe(v)),
               ),
               _row(
                 l('Ses izi'),
                 VoicePrint.instance.taught
                     ? l('Tanıtıldı. Sesiniz değiştiyse yeniden tanıtın.')
+                    : s.onlyMe
+                    ? l('Ses izi yüklenemedi. Sesli kullanım için sesinizi yeniden tanıtın veya “Yalnız benim sesim”i kapatın.')
                     : l('Henüz tanıtılmadı.'),
                 Row(
                   mainAxisSize: MainAxisSize.min,

@@ -369,17 +369,19 @@ class _YankiOrbState extends State<YankiOrb>
             style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
           ),
           Text(
-            l('“Evet” deyin ya da seçin.'),
+            ajan.settings.onlyMe
+                ? l('“Evet, onaylıyorum” deyin.')
+                : l('“Evet” deyin ya da seçin.'),
             maxLines: 1,
             style: const TextStyle(fontSize: 11, color: Color(0xFF8FB4D8)),
           ),
           const SizedBox(height: 6),
           Row(
             children: [
-              button(l('Onayla'), a.approve, main: true),
+              button(l('Onayla'), () => a.approve(ask), main: true),
               if (ask.canAllowAlways)
-                button(l('Hep izin ver'), () => unawaited(a.allowAlways())),
-              button(l('Vazgeç'), a.cancel),
+                button(l('Hep izin ver'), () => unawaited(a.allowAlways(ask))),
+              button(l('Vazgeç'), () => a.cancel(ask)),
             ],
           ),
         ],

@@ -68,6 +68,7 @@ Future<void> runAjanApp(List<String> arguments) async {
   await windowManager.setTitle('LifeOS Yankı');
   await windowManager.setMinimumSize(AjanApp.compactSize);
   await AiSettings.load();
+  await VoicePrint.instance.load();
   await DotFieldBackdrop.load();
   await AjanBridge.setShown(false);
   runApp(
@@ -202,7 +203,6 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     wake.onlyMe = ajan.settings.onlyMe;
     wake.keepHeard = ajan.settings.heardLog;
     SpeakerGuard.instance.wanted = ajan.settings.onlyMe;
-    unawaited(VoicePrint.instance.load());
     if (!_wantWake) {
       if (wake.on) unawaited(wake.stop());
       return;

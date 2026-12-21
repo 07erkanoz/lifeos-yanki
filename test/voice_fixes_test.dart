@@ -1,4 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:lifeos_yanki/services/voice/live_audio.dart';
+import 'package:lifeos_yanki/services/voice/speaker_guard.dart';
+import 'package:lifeos_yanki/services/voice/speech_gate.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_yanki/services/ai/ai_assistant.dart';
@@ -32,7 +37,55 @@ class _HeldTools implements LiveToolBox {
   double get spent => 0;
 }
 
+class _Mic extends LiveMicrophone {
+  @override
+  Future<void> open(void Function(Uint8List) take) async {}
+}
+
+class _Vad implements SpeechDetector {
+  int calls = 0;
+  @override
+  bool hears(Float32List samples) {
+    calls++;
+    return false;
+  }
+
+  @override
+  void reset() {}
+  @override
+  void dispose() {}
+}
+
 void main() {
+  test('Live can enable only-me after microphone startup', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final guard = SpeakerGuard.instance;
+    guard.wanted = false;
+    final detectors = <_Vad>[];
+    final live = LiveConversation(
+      tools: _HeldTools(),
+      prepare: () async {},
+      microphone: _Mic(),
+      detector: () async {
+        final vad = _Vad();
+        detectors.add(vad);
+        return vad;
+      },
+    );
+    addTearDown(() async {
+      guard.wanted = false;
+      await live.stop();
+      live.dispose();
+    });
+    await live.start(handsFree: true);
+    expect(live.active, isTrue);
+    guard.wanted = true;
+    final sent = <Uint8List>[];
+    guard.take(Uint8List(640)..first = 1, sent.add);
+    expect(detectors.last.calls, 1);
+    expect(sent.single.first, 0);
+  });
+
   group('WorkCount', () {
     test('a call from before a reset does not count down', () {
       final w = WorkCount();

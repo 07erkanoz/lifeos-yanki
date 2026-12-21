@@ -911,7 +911,9 @@ class _JarvisViewState extends State<JarvisView>
                   children: [
                     Expanded(
                       child: Text(
-                        l('“Evet” deyin ya da seçin.'),
+                        ajan.settings.onlyMe
+                            ? l('“Evet, onaylıyorum” deyin.')
+                            : l('“Evet” deyin ya da seçin.'),
                         style: const TextStyle(
                           fontSize: 12,
                           color: Color(0xFF8FB4D8),
@@ -920,22 +922,21 @@ class _JarvisViewState extends State<JarvisView>
                     ),
                     button(
                       l('Vazgeç'),
-                      AjanApprovals.instance.cancel,
+                      () => AjanApprovals.instance.cancel(ask),
                       main: false,
                     ),
-                    if (AjanApprovals.instance.asking?.canAllowAlways ??
-                        false) ...[
+                    if (ask.canAllowAlways) ...[
                       const SizedBox(width: 10),
                       button(
                         l('Hep izin ver'),
-                        () => unawaited(AjanApprovals.instance.allowAlways()),
+                        () => unawaited(AjanApprovals.instance.allowAlways(ask)),
                         main: false,
                       ),
                     ],
                     const SizedBox(width: 10),
                     button(
                       l('Onayla'),
-                      AjanApprovals.instance.approve,
+                      () => AjanApprovals.instance.approve(ask),
                       main: true,
                     ),
                   ],

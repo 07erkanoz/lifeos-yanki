@@ -217,6 +217,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   ValueListenable<double> get level =>
       speaker.playing ? speaker.level : microphone.level;
   LiveLine? _heardLine, _saidLine;
+  AjanApprovalAsk? _heardAsk;
 
   /// What this conversation cost, and its last answer.
   LiveCost spent = const LiveCost();
@@ -271,10 +272,9 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         await _openSession();
       }
       final guard = SpeakerGuard.instance;
-      if (guard.active) {
-        _guardDetector ??= await _detector();
-        guard.detector = _guardDetector;
-      }
+      // Only-me may be enabled while this microphone is already open.
+      _guardDetector ??= await _detector();
+      guard.detector = _guardDetector;
       guard.reset();
       await microphone.open(_fromMicrophone);
       _clock = Timer.periodic(const Duration(milliseconds: 250), (_) => tick());
@@ -315,6 +315,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _clock = null;
     final s = _session;
     _session = null;
+    SpeakerGuard.instance.reset();
     await microphone.close();
     await speaker.clear();
     await s?.close();
@@ -377,7 +378,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       _sameSession = 0;
       _lastActivity = DateTime.now();
       for (final p in _waitingSound) {
-        _session!.sendAudio(p);
+        SpeakerGuard.instance.take(p, _session!.sendAudio);
       }
       _set(LiveState.listening);
     } finally {
@@ -432,7 +433,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     }
     // Only the person's voice, when Yankı is to answer them alone: another
     // voice's speech never reaches Live.
-    SpeakerGuard.instance.take(pcm, (p) => _session?.sendAudio(p));
+    SpeakerGuard.instance.take(pcm, s.sendAudio);
   }
 
   // About four seconds while a session is being opened.
@@ -448,6 +449,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   void _heard(String text) {
     _lastActivity = DateTime.now();
+    if (_heardLine == null) _heardAsk = AjanApprovals.instance.asking;
     final l = _heardLine ??= _line('avukat');
     l.text += text;
     if (!_replying) _set(LiveState.thinking);
@@ -477,13 +479,14 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _heardLine?.text = _heardLine!.text.trim();
     _saidLine?.text = _saidLine!.text.trim();
     _heardLine = _saidLine = null;
+    _heardAsk = null;
   }
 
   void _turnComplete(LiveSession s) {
     // An open ask answered in the person's own words ("evet", "vazgeç"):
     // only what reached Live, so only the person's voice when
     // [SpeakerGuard] is on.
-    AjanApprovals.instance.heard(_heardLine?.text ?? '');
+    AjanApprovals.instance.heard(_heardLine?.text ?? '', _heardAsk);
     if (isStopCommand(_heardLine?.text ?? '')) {
       _endTurn();
       unawaited(stop());
@@ -532,7 +535,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       _session = fresh;
       _sameSession = 0;
       for (final p in _waitingSound) {
-        fresh.sendAudio(p);
+        SpeakerGuard.instance.take(p, fresh.sendAudio);
       }
       await old.close();
     } catch (_) {
@@ -540,7 +543,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       // is not lost.
       if (identical(_session, old) && old.open) {
         for (final p in _waitingSound) {
-          old.sendAudio(p);
+          SpeakerGuard.instance.take(p, old.sendAudio);
         }
       }
     } finally {

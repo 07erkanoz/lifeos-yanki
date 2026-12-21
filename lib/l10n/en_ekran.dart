@@ -241,8 +241,11 @@ const enEkran = <String, String>{
   'Ses tanıma modeli indiriliyor… %{0}': 'Downloading the voice recognition model… {0}%',
   'İnen ses tanıma modeli beklenen dosya değil.': 'The downloaded voice recognition model is not the expected file.',
   'Yeterince konuşma duyulmadı; yeniden deneyin.': 'Not enough speech was heard; try again.',
+  'Ses doğrulanamadı. Ayarlar’dan ses izinizi kontrol edin.':
+      'Voice verification failed. Check your voice print in Settings.',
   'Başka bir ses: açılmadı.': 'Another voice: not opened.',
   '(başka bir ses; cevap verilmedi)': '(another voice; not answered)',
+  '“Evet, onaylıyorum” deyin.': 'Say “yes, confirm”.',
   '“Evet” deyin ya da seçin.': 'Say “yes” or choose.',
   'Gemini anahtarı kaydedildi.': 'Gemini key saved.',
   'Anahtar kaydedilemedi.': 'The key could not be saved.',
@@ -250,6 +253,8 @@ const enEkran = <String, String>{
   'Penceresiz (tepsi ve bildirim)': 'No window (tray and notifications)',
   'Açılış': 'Opening',
   '“Merhaba Yankı” denince Yankı nasıl açılsın. Küre ve penceresizde de konuşma, onay ve cevaplar çalışır.': 'How Yankı opens when you say “Merhaba Yankı”. Talking, approvals and answers work in the orb and with no window too.',
+  'Ses izi yüklenemedi. Sesli kullanım için sesinizi yeniden tanıtın veya “Yalnız benim sesim”i kapatın.':
+      'Voice print unavailable. Teach your voice again or turn off “Only my voice” to use voice commands.',
   'Yalnız benim sesim': 'Only my voice',
   'Yankı yalnız tanıttığınız sese cevap verir: başka birinin sözü, televizyon ya da hoparlördeki görüşme yok sayılır ve onların “evet”i onay sayılmaz. Bir kilit değildir; kaydınız ya da çok benzer bir ses geçebilir.': 'Yankı answers only the voice you taught it: someone else’s words, the television or a call on the loudspeaker are ignored, and their “yes” approves nothing. It is not a lock: a recording of you or a very similar voice can pass.',
   'Önce sesinizi tanıtın: dört kısa cümle okursunuz, yalnız sesinizin izi bu bilgisayarda kalır.': 'Teach your voice first: you read four short sentences, and only your voice print stays on this computer.',

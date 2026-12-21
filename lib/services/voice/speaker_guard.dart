@@ -20,13 +20,23 @@ import 'voice_print.dart';
 ///   another voice's turn is taken back from the conversation and its
 ///   answer stopped by the caller.
 class SpeakerGuard {
-  SpeakerGuard._();
+  SpeakerGuard._() : _verify = VoicePrint.instance.check;
+
+  @visibleForTesting
+  SpeakerGuard.forTest(this._verify);
+
+  final Future<bool?> Function(Float32List) _verify;
   static final instance = SpeakerGuard._();
 
   /// Set from the settings (onlyMe).
-  bool wanted = false;
+  bool _wanted = false;
+  set wanted(bool value) {
+    if (_wanted == value) return;
+    _wanted = value;
+    reset();
+  }
 
-  bool get active => wanted && VoicePrint.instance.taught;
+  bool get active => _wanted;
 
   final _recent = RecentSound(keep: const Duration(seconds: 20));
   DateTime? _speechFrom;
@@ -63,6 +73,7 @@ class SpeakerGuard {
   Future<void> stopListening() async {
     final sub = _in;
     _in = null;
+    reset();
     if (sub == null) return;
     await sub.cancel();
     if (_opened) {
@@ -93,9 +104,7 @@ class SpeakerGuard {
         ? const Duration(seconds: 2)
         : DateTime.now().difference(from) + const Duration(milliseconds: 300);
     final ms = spoken.inMilliseconds.clamp(1000, 15000);
-    return VoicePrint.instance.check(
-      _recent.last(Duration(milliseconds: ms)),
-    );
+    return VoicePrint.instance.check(_recent.last(Duration(milliseconds: ms)));
   }
 
   // ── Gemini: held until checked ──────────────────────────────────────
@@ -104,7 +113,13 @@ class SpeakerGuard {
   final _held = <Uint8List>[];
   int _heldSpeech = 0;
   _Turn _turn = _Turn.quiet;
-  void Function(Uint8List pcm)? _send;
+  int _generation = 0;
+  int _leadBytes = 0;
+  static final _minimum =
+      VoicePrint.rate * VoicePrint.shortest.inMilliseconds ~/ 1000;
+  final _next = <(Uint8List, void Function(Uint8List))>[];
+  // 400 ms of mono 16-bit audio.
+  static const _maxLeadBytes = VoicePrint.rate * 2 * 400 ~/ 1000;
 
   /// The detector [take] tells speech from silence with.
   set detector(SpeechDetector? d) => _detector = d;
@@ -113,31 +128,46 @@ class SpeakerGuard {
   /// handed to [send] now, later (once checked) or never (another voice).
   void take(Uint8List pcm, void Function(Uint8List pcm) send) {
     final d = _detector;
-    if (!active || d == null) return send(pcm);
-    _send = send;
-    _recent.addPcm(pcm);
+    if (!active) return send(pcm);
+    if (d == null) return;
+    // Replay post-boundary frames through the detector in order. Never
+    // let one speaker's verdict authorize the next stretch.
+    if (_turn == _Turn.checking && _ended) {
+      _next.add((pcm, send));
+      return;
+    }
     final speaking = d.hears(pcmFloats(pcm));
     switch (_turn) {
       case _Turn.quiet:
-        if (!speaking) return send(pcm);
+        // VAD detects speech late. Keep the onset locally and send only
+        // synthetic silence until the speaker has been verified.
+        _held.add(pcm);
+        _leadBytes += pcm.length;
+        if (!speaking) {
+          while (_held.length > 1 &&
+              _leadBytes - _held.first.length >= _maxLeadBytes) {
+            _leadBytes -= _held.removeAt(0).length;
+          }
+          return send(Uint8List(pcm.length));
+        }
+        _heldSpeech = _leadBytes ~/ 2;
+        _leadBytes = 0;
         _turn = _Turn.holding;
-        _held
-          ..clear()
-          ..add(pcm);
-        _heldSpeech = pcm.length ~/ 2;
       case _Turn.holding:
+        // Collect real trailing silence for a short first word. Never
+        // borrow a second utterance to meet the minimum sample length.
+        if (_ended && speaking) {
+          _held.clear();
+          _ended = false;
+          _heldSpeech = 0;
+        }
         _held.add(pcm);
         _heldSpeech += pcm.length ~/ 2;
-        if (_heldSpeech >= VoicePrint.rate) {
+        _ended = !speaking;
+        if (_heldSpeech >= VoicePrint.rate ||
+            (_ended && _heldSpeech >= _minimum)) {
           _turn = _Turn.checking;
-          unawaited(_check());
-        } else if (!speaking && _heldSpeech < VoicePrint.rate ~/ 3) {
-          // A cough: let it go as it was.
-          for (final p in _held) {
-            send(p);
-          }
-          _held.clear();
-          _turn = _Turn.quiet;
+          unawaited(_check(send, _generation));
         }
       case _Turn.checking:
         _held.add(pcm);
@@ -147,30 +177,50 @@ class SpeakerGuard {
       case _Turn.dropping:
         if (!speaking) {
           _turn = _Turn.quiet;
-          send(pcm);
+          send(Uint8List(pcm.length));
         }
     }
+    if (!speaking && _turn == _Turn.checking) _ended = true;
   }
 
-  Future<void> _check() async {
-    final mine = await VoicePrint.instance.check(
-      _recent.last(const Duration(milliseconds: 1500)),
-    );
-    if (_turn != _Turn.checking) return;
-    if (mine == false) {
-      _held.clear();
-      _turn = _Turn.dropping;
-      return;
-    }
-    final send = _send;
+  bool _ended = false;
+
+  Future<void> _check(void Function(Uint8List) send, int generation) async {
+    final samples = RecentSound();
     for (final p in _held) {
-      send?.call(p);
+      samples.addPcm(p);
+    }
+    final mine = await _verify(
+      samples.last(const Duration(milliseconds: 1500)),
+    );
+    if (generation != _generation || _turn != _Turn.checking) return;
+    if (mine == true) {
+      for (final p in _held) {
+        send(p);
+      }
     }
     _held.clear();
-    _turn = _Turn.passing;
+    _turn = _ended
+        ? _Turn.quiet
+        : mine == true
+        ? _Turn.passing
+        : _Turn.dropping;
+    _ended = false;
+    if (_next.isNotEmpty) {
+      final pending = _next.toList();
+      _next.clear();
+      for (final (pcm, sink) in pending) {
+        take(pcm, sink);
+      }
+    }
   }
 
   void reset() {
+    _generation++;
+    _next.clear();
+    _recent.clear();
+    _leadBytes = 0;
+    _ended = false;
     _held.clear();
     _heldSpeech = 0;
     _turn = _Turn.quiet;

@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_yanki/services/voice/voice_print.dart';
+import 'package:lifeos_yanki/services/voice/speaker_guard.dart';
+import 'package:lifeos_yanki/services/voice/speech_gate.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
 Float32List _pcm(String path) {
@@ -15,6 +18,19 @@ Float32List _pcm(String path) {
 }
 
 void main() {
+  test('invalid speaker profiles are not treated as enrolled', () {
+    final valid = [1, ...List.filled(191, 0)];
+    String profile(List<int> v, double t) => jsonEncode({'izi': v, 'esik': t});
+    expect(VoicePrint.decodePrint(profile(valid, 0.6)).$1.length, 192);
+    for (final data in [
+      profile([], 0.6),
+      profile(List.filled(192, 0), 0.6),
+      profile(valid, 0),
+    ]) {
+      expect(() => VoicePrint.decodePrint(data), throwsFormatException);
+    }
+  });
+
   test('cosine of unit prints', () {
     final a = VoicePrint.unit(Float32List.fromList([3, 4]));
     expect(a[0], closeTo(.6, 1e-6));
@@ -38,37 +54,89 @@ void main() {
   // YANKI_SPEAKER=<folder with the model and voices' 16 kHz PCM
   // (<voice>_<n>.pcm)> YANKI_SHERPA_LIB=/opt/lifeos-yanki/lib
   final folder = Platform.environment['YANKI_SPEAKER'];
-  test(
-    'one voice scores above another with the real model',
-    () async {
-      sherpa.initBindings(Platform.environment['YANKI_SHERPA_LIB']);
-      final model = File(
-        '$folder/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
-      );
-      final e = sherpa.SpeakerEmbeddingExtractor(
-        config: sherpa.SpeakerEmbeddingExtractorConfig(
-          model: model.path,
-          debug: false,
-        ),
-      );
-      Float32List embed(String f) {
-        final s = e.createStream();
-        s.acceptWaveform(samples: _pcm('$folder/$f'), sampleRate: 16000);
-        s.inputFinished();
-        final v = VoicePrint.unit(e.compute(s));
-        s.free();
-        return v;
-      }
+  test('one voice scores above another with the real model', () async {
+    sherpa.initBindings(Platform.environment['YANKI_SHERPA_LIB']);
+    final model = File(
+      '$folder/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx',
+    );
+    final e = sherpa.SpeakerEmbeddingExtractor(
+      config: sherpa.SpeakerEmbeddingExtractorConfig(
+        model: model.path,
+        debug: false,
+      ),
+    );
+    Float32List embed(String f) {
+      final s = e.createStream();
+      s.acceptWaveform(samples: _pcm('$folder/$f'), sampleRate: 16000);
+      s.inputFinished();
+      final v = VoicePrint.unit(e.compute(s));
+      s.free();
+      return v;
+    }
 
-      final m = [for (final i in [1, 2, 3]) embed('tr+m3_$i.pcm')];
-      final f = [for (final i in [4, 5, 6]) embed('tr+f2_$i.pcm')];
-      final same = VoicePrint.score(m[0], m[1]);
-      final other = VoicePrint.score(m[0], f[0]);
+    final m = [
+      for (final i in [1, 2, 3]) embed('tr+m3_$i.pcm'),
+    ];
+    final f = [
+      for (final i in [4, 5, 6]) embed('tr+f2_$i.pcm'),
+    ];
+    expect(m.first.length, 192);
+    final same = VoicePrint.score(m[0], m[1]);
+    final other = VoicePrint.score(m[0], f[0]);
+    // ignore: avoid_print
+    print('same voice $same, another $other');
+    expect(same, greaterThan(other));
+    final mean = VoicePrint.unit(
+      Float32List.fromList([
+        for (var i = 0; i < 192; i++) m[0][i] + m[1][i] + m[2][i],
+      ]),
+    );
+    final threshold = VoicePrint.thresholdFor([
+      for (final x in m) VoicePrint.score(mean, x),
+    ]);
+    for (final word in ['evet', 'hayır', 'evet onaylıyorum']) {
+      final file = File('$folder/$word.pcm');
+      if (!file.existsSync()) continue;
+      final vad = SileroDetector.at(
+        'assets/ses/silero_vad.onnx',
+        library: Platform.environment['YANKI_SHERPA_LIB'],
+      );
+      final scores = <double>[];
+      final guard =
+          SpeakerGuard.forTest((samples) async {
+              expect(samples.length, greaterThanOrEqualTo(11200));
+              final stream = e.createStream();
+              stream.acceptWaveform(samples: samples, sampleRate: 16000);
+              stream.inputFinished();
+              final score = VoicePrint.score(
+                mean,
+                VoicePrint.unit(e.compute(stream)),
+              );
+              stream.free();
+              scores.add(score);
+              return score >= threshold;
+            })
+            ..detector = vad
+            ..wanted = true;
+      final pcm = Uint8List.fromList([
+        ...Uint8List(16000),
+        ...file.readAsBytesSync(),
+        ...Uint8List(32000),
+      ]);
+      final sent = <Uint8List>[];
+      for (var i = 0; i + 1024 <= pcm.length; i += 1024) {
+        guard.take(Uint8List.sublistView(pcm, i, i + 1024), sent.add);
+        await Future<void>.value();
+      }
+      vad.dispose();
       // ignore: avoid_print
-      print('same voice $same, another $other');
-      expect(same, greaterThan(other));
-      e.free();
-    },
-    skip: folder == null ? 'YANKI_SPEAKER not set' : null,
-  );
+      print('$word scores $scores threshold $threshold');
+      expect(scores, isNotEmpty);
+      expect(
+        sent.any((p) => p.any((x) => x != 0)),
+        scores.any((x) => x >= threshold),
+      );
+    }
+    e.free();
+  }, skip: folder == null ? 'YANKI_SPEAKER not set' : null);
 }

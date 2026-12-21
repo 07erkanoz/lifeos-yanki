@@ -52,7 +52,7 @@ class VoicePrint extends ChangeNotifier {
 
   sherpa.SpeakerEmbeddingExtractor? _extractor;
   Float32List? _kept;
-  bool _loaded = false;
+  Future<void>? _loading;
 
   /// Said while the model downloads or fails, for the settings page.
   final message = ValueNotifier<String>('');
@@ -69,14 +69,33 @@ class VoicePrint extends ChangeNotifier {
       File(p.join((await supportDirectory()).path, 'ses-izi.json'));
 
   /// The kept print, read once.
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() => _loading ??= _load();
+
+  @visibleForTesting
+  static (Float32List, double) decodePrint(String data) {
+    final json = jsonDecode(data) as Map;
+    final v = json['izi'] as List;
+    final t = (json['esik'] as num?)?.toDouble() ?? 0.6;
+    final vector = Float32List.fromList([
+      for (final x in v) (x as num).toDouble(),
+    ]);
+    final norm = score(vector, vector);
+    if (vector.length != 192 ||
+        !norm.isFinite ||
+        (norm - 1).abs() > 0.001 ||
+        !t.isFinite ||
+        t < 0.58 ||
+        t > 0.72) {
+      throw const FormatException('Invalid speaker profile');
+    }
+    return (vector, t);
+  }
+
+  Future<void> _load() async {
     try {
-      final json = jsonDecode(await (await _file()).readAsString());
-      final v = (json as Map)['izi'] as List;
-      _kept = Float32List.fromList([for (final x in v) (x as num).toDouble()]);
-      if (json['esik'] case final num t) threshold = t.toDouble();
+      final (vector, limit) = decodePrint(await (await _file()).readAsString());
+      _kept = vector;
+      threshold = limit;
     } catch (_) {
       _kept = null;
     }

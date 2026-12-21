@@ -622,6 +622,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     } catch (_) {}
     await SpeakerGuard.instance.stopListening();
     _verdict = null;
+    _turnAsk = null;
     _heard = _said = null;
     _spoken = [];
     _working.reset();
@@ -761,6 +762,9 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   void heardForTest(String text) => _done('user', text);
 
   @visibleForTesting
+  void speechStartedForTest() => _speechStarted(null);
+
+  @visibleForTesting
   Future<Map<String, Object?>> toolCallForTest(
     String name,
     Map<String, Object?> args,
@@ -866,26 +870,30 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
   }
 
   void _done(String role, String text) {
+    final ask = _turnAsk;
+    if (role == 'user') _turnAsk = null;
     final verdict = _verdict;
     if (role == 'user' && verdict != null) {
       _verdict = null;
-      unawaited(verdict.then((mine) => _doneChecked(role, text, mine)));
+      unawaited(verdict.then((mine) => _doneChecked(role, text, mine, ask)));
       return;
     }
-    _doneChecked(role, text, true);
+    _doneChecked(role, text, SpeakerGuard.instance.active ? null : true, ask);
   }
 
-  void _doneChecked(String role, String text, bool? mine) {
+  void _doneChecked(String role, String text, bool? mine, AjanApprovalAsk? ask) {
     _lastActivity = DateTime.now();
-    if (role == 'user' && mine == false) {
-      (_heard ?? _line('avukat')).text = l('(başka bir ses; cevap verilmedi)');
+    if (role == 'user' && mine != true) {
+      (_heard ?? _line('avukat')).text = mine == null
+          ? l('Ses doğrulanamadı. Ayarlar’dan ses izinizi kontrol edin.')
+          : l('(başka bir ses; cevap verilmedi)');
       _heard = null;
       notifyListeners();
       return;
     }
     if (role == 'user') {
       // An open ask answered in the person's own words ("evet").
-      AjanApprovals.instance.heard(text);
+      AjanApprovals.instance.heard(text, ask);
       if (text.isNotEmpty) (_heard ?? _line('avukat')).text = text.trim();
       _heard = null;
       if (text.trim().isNotEmpty) {
@@ -925,18 +933,27 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
       }
       final type = '${e['type']}';
       if (type == 'input_audio_buffer.speech_started') {
-        _said = null;
-        _turnItem = e['item_id'] as String?;
-        SpeakerGuard.instance.turnStarted();
-        notifyListeners();
+        _speechStarted(e['item_id'] as String?);
       } else if (type == 'input_audio_buffer.speech_stopped') {
         final item = e['item_id'] as String? ?? _turnItem;
         final verdict = _verdict = SpeakerGuard.instance.turnEnded();
         unawaited(verdict.then((mine) {
-          if (mine == false) _notMine(item);
+          if (mine != true) _notMine(item);
         }));
       }
     } catch (_) {}
+  }
+
+  // A delayed transcript can only answer the prompt open at speech onset.
+  AjanApprovalAsk? _turnAsk;
+
+  void _speechStarted(String? item) {
+    _said = null;
+    _turnItem = item;
+    _turnAsk = AjanApprovals.instance.asking;
+    _verdict = null;
+    SpeakerGuard.instance.turnStarted();
+    notifyListeners();
   }
 
   /// The realtime item of the turn being spoken.
