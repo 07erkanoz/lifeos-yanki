@@ -289,9 +289,33 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     }
   }
 
+  /// Counts the stops: an opening that was stopped goes no further
+  /// (22.12.2026: stopped while connecting, it went on and opened the
+  /// microphone behind a window that said it was closed).
+  int _stops = 0;
+  int _startingAt = -1;
+
   @override
-  Future<void> start({bool handsFree = false}) =>
-      _starting ??= _start().whenComplete(() => _starting = null);
+  Future<void> start({bool handsFree = false}) {
+    if (_starting case final s? when _startingAt == _stops) return s;
+    final before = _starting;
+    final at = _startingAt = _stops;
+    late final Future<void> mine;
+    return _starting = mine =
+        () async {
+          // A stopped opening lets go of what it holds first.
+          if (before != null) await before;
+          if (_closing.isNotEmpty) await Future.wait(_closing);
+          if (at == _stops) await _start();
+        }().whenComplete(() {
+          if (identical(_starting, mine)) _starting = null;
+        });
+  }
+
+  /// Completed when this conversation is stopped: heavy work handed to
+  /// Claude for it ends too.
+  Future<void> get ended => _ended.future;
+  var _ended = Completer<void>();
 
   /// Each step of opening the voice and how long it took, when set: to
   /// find what kept the lawyer waiting (22 Kasım 2026).
@@ -310,6 +334,11 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     final clock = Stopwatch()..start();
     void step(String what) =>
         trace?.call('${clock.elapsedMilliseconds} ms $what');
+    final at = _stops;
+    void goOn() {
+      if (at != _stops) throw const _Stopped();
+    }
+
     error = null;
     _set(LiveState.connecting);
     try {
@@ -321,10 +350,17 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
       }
       step('ayarlar');
       final server = await _alive();
+      goOn();
       step('codex açıldı');
       final tools = greeting ? <Map<String, Object?>>[] : await _declarations();
+      goOn();
       step('araçlar hazır (${tools.length})');
-      final work = _work = await AiAssistant.privateTemp('lifeos-yanki-codex-');
+      final work = await AiAssistant.privateTemp('lifeos-yanki-codex-');
+      if (at != _stops) {
+        _remove(work);
+        throw const _Stopped();
+      }
+      _work = work;
       Future<String> newThread() async {
         final started = await server.request('thread/start', {
           'ephemeral': true,
@@ -345,11 +381,12 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         return '${(started['thread'] as Map)['id']}';
       }
 
-      _thread = await newThread();
-      _conversation = _thread!;
+      final thread = await newThread();
+      goOn();
+      _conversation = _thread = thread;
       step('thread/start');
 
-      _mic = await navigator.mediaDevices.getUserMedia({
+      final mic = await navigator.mediaDevices.getUserMedia({
         // flutter_webrtc's Linux build (1.6, flutter_media_stream.cc,
         // getAudioProcessingFlag) reads these flat keys into libwebrtc's
         // audio options, so they take effect there too. On headphones the
@@ -362,25 +399,39 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         },
         'video': false,
       });
+      if (at != _stops) {
+        await _letGo(mic);
+        throw const _Stopped();
+      }
+      _mic = mic;
       // Yankı's own ear beside WebRTC's, to tell the person's turns from
       // another voice's (Settings › Ses › Yalnız benim sesim).
       await SpeakerGuard.instance.listen();
+      if (at != _stops) {
+        await SpeakerGuard.instance.stopListening();
+        throw const _Stopped();
+      }
       // OpenAI answers the voice's connection in one or two seconds, but
       // now and then only after half a minute: Folio Ajan stood at
       // "Bağlanıyor" (22 Kasım 2026). An answer that is late is not waited
       // for: that one is let go and asked again, on a thread of its own so
       // that its late events are not taken for the new one's.
       for (var attempt = 1; ; attempt++) {
-        final pc = _pc = await createPeerConnection({
-          'sdpSemantics': 'unified-plan',
-        });
-        for (final t in _mic!.getAudioTracks()) {
-          await pc.addTrack(t, _mic!);
+        final pc = await createPeerConnection({'sdpSemantics': 'unified-plan'});
+        if (at != _stops) {
+          await pc.close();
+          throw const _Stopped();
         }
-        final events = _events = await pc.createDataChannel(
+        _pc = pc;
+        for (final t in mic.getAudioTracks()) {
+          await pc.addTrack(t, mic);
+        }
+        final events = await pc.createDataChannel(
           'oai-events',
           RTCDataChannelInit(),
         );
+        goOn();
+        _events = events;
         events.onMessage = _event;
         pc.onConnectionState = (c) {
           trace?.call('${clock.elapsedMilliseconds} ms bağlantı: ${c.name}');
@@ -396,6 +447,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         step('mikrofon ve WebRTC');
         final offer = await pc.createOffer({'offerToReceiveAudio': true});
         await pc.setLocalDescription(offer);
+        goOn();
         step('teklif hazır');
         _answer = Completer<String>();
         await server.request('thread/realtime/start', {
@@ -441,21 +493,36 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
               await pc.close();
             } catch (_) {}
           }());
-          _thread = await newThread();
+          final again = await newThread();
+          goOn();
+          _thread = again;
           continue;
         }
         step('Codex cevap verdi (SDP)');
+        goOn();
         await pc.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+        goOn();
         break;
       }
       _clock = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
     } on _Refused catch (e) {
+      if (at != _stops) return;
       error = e.message;
       await stop();
     } catch (e) {
+      // Stopped meanwhile: [stop] took what was open, and an error that
+      // came of it is not one to show.
+      if (at != _stops) return;
       error = _explain(e);
       await stop();
     }
+  }
+
+  static Future<void> _letGo(MediaStream? mic) async {
+    for (final t in mic?.getTracks() ?? const <MediaStreamTrack>[]) {
+      await t.stop();
+    }
+    await mic?.dispose();
   }
 
   static String _explain(Object e) {
@@ -589,11 +656,28 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     }
   }
 
+  /// The stops not yet done: a new opening waits for them, so that the
+  /// end of the last conversation does not end the next.
+  final _closing = <Future<void>>{};
+
   @override
-  Future<void> stop() async {
+  Future<void> stop() {
+    late final Future<void> mine;
+    mine = _stop().whenComplete(() => _closing.remove(mine));
+    _closing.add(mine);
+    return mine;
+  }
+
+  Future<void> _stop() async {
     // Asked from several places at once (the button, the connection
     // dropping, the session closing): each part is taken once.
     final thread = _thread, events = _events, mic = _mic, pc = _pc;
+    _stops++;
+    if (!_ended.isCompleted) _ended.complete();
+    _ended = Completer<void>();
+    // What this conversation still asks is not done after it.
+    AjanApprovals.instance.cancel();
+    _tools?.conversationEnded();
     _thread = null;
     _events = null;
     _mic = null;
@@ -614,10 +698,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     }
     try {
       await events?.close();
-      for (final t in mic?.getTracks() ?? const <MediaStreamTrack>[]) {
-        await t.stop();
-      }
-      await mic?.dispose();
+      await _letGo(mic);
       await pc?.close();
     } catch (_) {}
     await SpeakerGuard.instance.stopListening();
@@ -881,7 +962,12 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
     _doneChecked(role, text, SpeakerGuard.instance.active ? null : true, ask);
   }
 
-  void _doneChecked(String role, String text, bool? mine, AjanApprovalAsk? ask) {
+  void _doneChecked(
+    String role,
+    String text,
+    bool? mine,
+    AjanApprovalAsk? ask,
+  ) {
     _lastActivity = DateTime.now();
     if (role == 'user' && mine != true) {
       (_heard ?? _line('avukat')).text = mine == null
@@ -937,9 +1023,11 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
       } else if (type == 'input_audio_buffer.speech_stopped') {
         final item = e['item_id'] as String? ?? _turnItem;
         final verdict = _verdict = SpeakerGuard.instance.turnEnded();
-        unawaited(verdict.then((mine) {
-          if (mine != true) _notMine(item);
-        }));
+        unawaited(
+          verdict.then((mine) {
+            if (mine != true) _notMine(item);
+          }),
+        );
       }
     } catch (_) {}
   }
@@ -975,7 +1063,8 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
 
     send({'type': 'response.cancel'});
     send({'type': 'output_audio_buffer.clear'});
-    if (item != null) send({'type': 'conversation.item.delete', 'item_id': item});
+    if (item != null)
+      send({'type': 'conversation.item.delete', 'item_id': item});
     trace?.call('başka bir ses: tur yok sayıldı');
   }
 }
@@ -991,6 +1080,11 @@ class CodexCatalog {
   const CodexCatalog(this.models, this.voices);
   final List<CodexModel> models;
   final List<String> voices;
+}
+
+/// The opening was stopped before it was done.
+class _Stopped implements Exception {
+  const _Stopped();
 }
 
 class _Refused implements Exception {

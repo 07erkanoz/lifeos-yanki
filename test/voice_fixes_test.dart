@@ -35,6 +35,9 @@ class _HeldTools implements LiveToolBox {
 
   @override
   double get spent => 0;
+
+  @override
+  void conversationEnded() {}
 }
 
 class _Mic extends LiveMicrophone {

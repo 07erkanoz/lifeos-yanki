@@ -17,6 +17,10 @@ abstract class ToolHost {
   /// Pictures the last calls gave (a screenshot), as data URLs: for a
   /// voice that can look at them.
   List<String> takeImages();
+
+  /// The conversation is over; the servers stay for the next one, but a
+  /// yes given for the whole conversation (the screen) goes.
+  void conversationEnded();
   Future<void> close();
 }
 
@@ -74,6 +78,13 @@ class AjanToolHost implements ToolHost {
 
   @override
   List<String> takeImages() => [for (final c in _clients) ...c.takeImages()];
+
+  @override
+  void conversationEnded() {
+    for (final c in _clients) {
+      c.conversationEnded();
+    }
+  }
 
   @override
   Future<void> close() async {

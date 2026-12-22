@@ -105,10 +105,12 @@ void main() {
       final old = a.asking!;
       final saving = a.allowAlways(old);
       final second = a.request('b', '');
-      final current = a.asking!;
+      expect(a.asking, same(old), reason: 'the second waits its turn');
       saved.complete();
       await saving;
-      expect(await first, isFalse);
+      expect(await first, isTrue);
+      await pumpEventQueue();
+      final current = a.asking!;
       a.approve(old);
       a.cancel(old);
       expect(a.heard('evet', old), isFalse);
@@ -143,7 +145,7 @@ void main() {
     expect(await answer, isTrue);
   });
 
-  test('a delayed Codex yes cannot approve a replacement ask', () async {
+  test('a Codex yes answers the ask it was said to, not the next', () async {
     final a = AjanApprovals.instance;
     a.shown++;
     addTearDown(() {
@@ -155,7 +157,11 @@ void main() {
     voice.speechStartedForTest();
     final second = a.request('second', '');
     voice.heardForTest('evet');
-    expect(await first, isFalse);
+    expect(await first, isTrue);
+    await pumpEventQueue();
+    expect(a.asking?.title, 'second');
+    // Begun while the first was open, written down after it was answered.
+    voice.heardForTest('evet');
     expect(a.asking?.title, 'second');
     a.cancel();
     expect(await second, isFalse);

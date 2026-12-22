@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import '../../l10n/dil.dart';
 import 'mcp_servers.dart';
 
@@ -43,7 +45,34 @@ class McpClient {
   Set<String> get changing => {..._changing};
 
   final _changing = <String>{};
+  final _destructive = <String>{};
   final _titles = <String, String>{};
+
+  /// Whether "hep izin ver" is offered for [tool] of [server]. Never for
+  /// what cannot be taken back or reaches someone else (22.12.2026): a
+  /// deletion, LifeOS's `lifeos` tool (any command at all), its support
+  /// tools on another's computer, a call or a message, and the screen,
+  /// whose one yes is the conversation's.
+  static bool mayAllowAlways(
+    McpServerConfig server,
+    String tool, {
+    bool destructive = false,
+  }) {
+    if (destructive || screenControl(tool)) return false;
+    if (server.id != McpServers.lifeosId) return true;
+    return tool != 'lifeos' &&
+        tool != 'nearby_send' &&
+        !tool.startsWith('support_') &&
+        !tool.startsWith('phone_') &&
+        !tool.startsWith('chat_');
+  }
+
+  bool _always(String tool) =>
+      mayAllowAlways(server, tool, destructive: _destructive.contains(tool));
+
+  /// Runs without asking: allowed for good, and still a tool that may be.
+  bool _free(String tool) =>
+      _always(tool) && McpServers.instance.isAllowed(server, tool);
 
   /// The tools that only read, by their own names: Claude may run them
   /// without asking.
@@ -52,8 +81,7 @@ class McpClient {
       if (!_changing.contains(n)) n,
   };
 
-  Process? _process;
-  StreamSubscription<String>? _lines;
+  _Link? _link;
 
   /// Every server started and not yet ended, to end them all when Yankı
   /// does ([endAll]).
@@ -66,20 +94,47 @@ class McpClient {
     _running.clear();
   }
 
-  final _waiting = <int, Completer<Map<String, Object?>>>{};
   var _next = 0;
   List<Map<String, Object?>>? _tools;
   String? lastError;
 
-  Future<Map<String, Object?>> _rpc(
+  /// How long an answer is waited for. A change that takes longer (an app
+  /// being installed) goes on by itself; see [call].
+  @visibleForTesting
+  static Duration patience = const Duration(seconds: 90);
+
+  /// Told when a change that outlasted [patience] ended: a desktop
+  /// notification, as the conversation may be over by then.
+  @visibleForTesting
+  static Future<void> Function(String title, bool ok, String said) finished =
+      _notifyFinished;
+
+  static Future<void> _notifyFinished(
+    String title,
+    bool ok,
+    String said,
+  ) async {
+    try {
+      await Process.run('notify-send', [
+        '--app-name=LifeOS Yankı',
+        '--icon=tr.com.lifeos.Yanki',
+        ok ? l('Bitti: {0}', [title]) : l('Tamamlanamadı: {0}', [title]),
+        if (!ok) said.length > 300 ? '${said.substring(0, 300)}…' : said,
+      ]);
+    } catch (_) {}
+  }
+
+  Completer<Map<String, Object?>> _ask(
+    _Link link,
     String method,
     Map<String, Object?> params, {
-    Duration timeout = const Duration(seconds: 90),
-  }) async {
-    final process = await _started();
+    bool changing = false,
+  }) {
     final id = ++_next;
-    final done = _waiting[id] = Completer<Map<String, Object?>>();
-    process.stdin.writeln(
+    final done = Completer<Map<String, Object?>>();
+    link.waiting[id] = (done, changing);
+    done.future.whenComplete(() => link.waiting.remove(id)).ignore();
+    link.process.stdin.writeln(
       jsonEncode({
         'jsonrpc': '2.0',
         'id': id,
@@ -87,17 +142,13 @@ class McpClient {
         'params': params,
       }),
     );
-    try {
-      return await done.future.timeout(timeout);
-    } finally {
-      _waiting.remove(id);
-    }
+    return done;
   }
 
-  Future<Process>? _starting;
+  Future<_Link>? _starting;
 
-  Future<Process> _started() async {
-    if (_process case final p?) return p;
+  Future<_Link> _started() async {
+    if (_link case final l?) return l;
     return _starting ??= () async {
       try {
         final p = await Process.start(
@@ -105,75 +156,117 @@ class McpClient {
           server.args,
           environment: server.env.isEmpty ? null : server.env,
         );
+        final link = _Link(p);
         _running.add(p);
-        unawaited(p.exitCode.then((_) => _running.remove(p)));
         final err = StringBuffer();
         p.stderr.transform(utf8.decoder).listen((s) {
           if (err.length < 4000) err.write(s);
         });
-        _lines = p.stdout
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .listen((line) {
-              try {
-                final m = jsonDecode(line);
-                if (m is! Map) return;
-                if (m.containsKey('method')) {
-                  // The server asks something of Yankı (ping, roots…):
-                  // never taken for the answer to one of Yankı's calls.
-                  if (m['id'] case final Object id) _answer(p, id, m['method']);
-                  return;
+        p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen(
+          (line) {
+            try {
+              final m = jsonDecode(line);
+              if (m is! Map) return;
+              if (m.containsKey('method')) {
+                // The server asks something of Yankı (ping, roots…):
+                // never taken for the answer to one of Yankı's calls.
+                if (m['id'] case final Object id) _answer(p, id, m['method']);
+                return;
+              }
+              if (m['id'] is int) {
+                final w = link.waiting[m['id']]?.$1;
+                if (w != null && !w.isCompleted) {
+                  w.complete(m.cast<String, Object?>());
                 }
-                if (m['id'] is int) {
-                  final w = _waiting[m['id']];
-                  if (w != null && !w.isCompleted) {
-                    w.complete(m.cast<String, Object?>());
-                  }
-                }
-              } catch (_) {}
-            });
+              }
+            } catch (_) {}
+          },
+        );
         unawaited(
           p.exitCode.then((code) {
-            if (identical(_process, p) || _process == null) {
+            _running.remove(p);
+            if (identical(_link, link) || _link == null) {
               final said = err.toString().trim();
               lastError = said.isEmpty ? l('çıktı ({0})', [code]) : said;
-              _reset();
             }
-          }),
-        );
-        final id = ++_next;
-        final hello = _waiting[id] = Completer<Map<String, Object?>>();
-        p.stdin.writeln(
-          jsonEncode({
-            'jsonrpc': '2.0',
-            'id': id,
-            'method': 'initialize',
-            'params': {
-              'protocolVersion': '2025-06-18',
-              'capabilities': {},
-              'clientInfo': {'name': 'lifeos-yanki', 'version': '1'},
-            },
+            _drop(link);
           }),
         );
         try {
-          await hello.future.timeout(const Duration(seconds: 20));
+          await _ask(link, 'initialize', {
+            'protocolVersion': '2025-06-18',
+            'capabilities': {},
+            'clientInfo': {'name': 'lifeos-yanki', 'version': '1'},
+          }).future.timeout(const Duration(seconds: 20));
         } catch (_) {
           // Not answering its first question: never used half started.
           p.kill();
           rethrow;
-        } finally {
-          _waiting.remove(id);
         }
         p.stdin.writeln(
           jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}),
         );
-        _process = p;
-        return p;
+        return _link = link;
       } finally {
         _starting = null;
       }
     }();
   }
+
+  /// [link] ended: what waited on it is told so.
+  void _drop(_Link link) {
+    if (identical(_link, link)) _link = null;
+    for (final (w, _) in link.waiting.values.toList()) {
+      if (!w.isCompleted) w.completeError(StateError('${server.id} ended'));
+    }
+  }
+
+  /// [link] is given to the change still running on it: later calls start
+  /// a fresh server (LifeOS's answers one call at a time), and the reading
+  /// ones queued behind that change are asked again there. Out of
+  /// [_running], so that Yankı quitting does not cut the change off; its
+  /// server ends by itself once its input closes.
+  void _setAside(_Link link) {
+    if (identical(_link, link)) _link = null;
+    _running.remove(link.process);
+    for (final (w, changing) in link.waiting.values.toList()) {
+      if (!changing && !w.isCompleted) w.completeError(const _Moved());
+    }
+  }
+
+  Future<void> _finishLater(
+    _Link link,
+    Future<Map<String, Object?>> answer,
+    String title,
+  ) async {
+    var ok = false;
+    var said = '';
+    try {
+      final r = await answer;
+      final result = (r['result'] as Map?) ?? const {};
+      ok = r['error'] == null && result['isError'] != true;
+      said = r['error'] is Map
+          ? '${(r['error'] as Map)['message']}'
+          : _textOf(result);
+    } catch (e) {
+      said = '$e';
+    }
+    _retire(link);
+    await finished(title, ok, said);
+  }
+
+  /// A server set aside ends with the last call it was kept for.
+  void _retire(_Link link) {
+    if (!identical(_link, link) &&
+        link.waiting.values.every((w) => w.$1.isCompleted)) {
+      link.process.kill();
+    }
+  }
+
+  static String _textOf(Map result) => [
+    for (final c in (result['content'] as List?) ?? const [])
+      if (c is Map && c['type'] == 'text') '${c['text']}',
+  ].join('\n');
 
   /// A request of the server's: `ping` answered, anything else told it
   /// is not offered (Yankı gives no roots, sampling or elicitation).
@@ -193,28 +286,20 @@ class McpClient {
     } catch (_) {}
   }
 
-  void _reset() {
-    _lines?.cancel();
-    _lines = null;
-    _process = null;
-    for (final w in _waiting.values) {
-      if (!w.isCompleted) w.completeError(StateError('${server.id} ended'));
-    }
-    _waiting.clear();
-  }
-
   /// The tools given, as Yankı declares them (with the server's prefix);
   /// none when the server does not answer.
   Future<List<Map<String, Object?>>> declarations() async {
     if (_tools case final t?) return t;
     try {
-      final r = await _rpc(
+      final link = await _started();
+      final r = await _ask(
+        link,
         'tools/list',
         {},
-        timeout: const Duration(seconds: 20),
-      );
+      ).future.timeout(const Duration(seconds: 20));
       final listed = (r['result'] as Map?)?['tools'];
       _changing.clear();
+      _destructive.clear();
       _titles.clear();
       final tools = <Map<String, Object?>>[];
       final asks = server.approve;
@@ -223,6 +308,9 @@ class McpClient {
         final name = t['name'] as String;
         final changing = changes(t, trusted: server.builtIn);
         if (changing) _changing.add(name);
+        if ((t['annotations'] as Map?)?['destructiveHint'] == true) {
+          _destructive.add(name);
+        }
         _titles[name] = '${t['title'] ?? name}';
         final said = '${t['description'] ?? ''}';
         tools.add({
@@ -230,7 +318,7 @@ class McpClient {
           'title': t['title'] ?? name,
           'description': server.prefix.isEmpty
               ? said
-              : changing && asks && !server.allowed.contains(name)
+              : changing && asks && !_free(name)
               ? '${server.name}: $said Değişiklik yapar: önce kullanıcıya ne '
                     'yapacağını tek cümleyle söyle ve aracı çağır; araç '
                     'kullanıcının "evet" demesini ya da onaylamasını bekler. '
@@ -277,12 +365,12 @@ class McpClient {
     }
     if (server.approve &&
         _changing.contains(bare) &&
-        !McpServers.instance.isAllowed(server, bare) &&
+        !_free(bare) &&
         !(_screenYes && screenControl(bare))) {
       final yes = await approve?.call(
         '${server.name} · ${_titles[bare]!}',
         detail(args),
-        server: server.id,
+        server: _always(bare) ? server.id : null,
         tool: bare,
       );
       if (yes == null) {
@@ -304,23 +392,28 @@ class McpClient {
       if (screenControl(bare)) _screenYes = true;
     }
     try {
-      final r = await _rpc('tools/call', {'name': bare, 'arguments': args});
+      final r = await _run(bare, args);
+      if (r == null) {
+        return jsonEncode({
+          'durum': 'suruyor',
+          'aciklama':
+              'İş başladı ve arka planda sürüyor; hata değil. Kullanıcıya '
+              'uzun sürdüğünü ve bitince masaüstü bildirimi geleceğini söyle; '
+              'aracı yeniden çağırma.',
+        });
+      }
       if (r['error'] case final Map e) {
         return jsonEncode({'durum': 'hata', 'aciklama': '${e['message']}'});
       }
       final result = (r['result'] as Map?) ?? const {};
-      final content = (result['content'] as List?) ?? const [];
-      for (final c in content) {
+      for (final c in (result['content'] as List?) ?? const []) {
         if (c is Map && c['type'] == 'image' && c['data'] is String) {
           _images.add(
             'data:${c['mimeType'] ?? 'image/png'};base64,${c['data']}',
           );
         }
       }
-      var text = [
-        for (final c in content)
-          if (c is Map && c['type'] == 'text') '${c['text']}',
-      ].join('\n');
+      var text = _textOf(result);
       if (_images.isNotEmpty) text = '$text\n(Ekran görüntüsü ekte.)';
       return result['isError'] == true
           ? jsonEncode({'durum': 'hata', 'aciklama': text})
@@ -332,6 +425,44 @@ class McpClient {
       });
     }
   }
+
+  /// The server's answer; null when a change outlasts [patience] and goes
+  /// on by itself (22.12.2026: a long install was reported as "yanıt
+  /// vermedi" while it went on and finished).
+  Future<Map<String, Object?>?> _run(
+    String tool,
+    Map<String, Object?> args, {
+    bool again = true,
+  }) async {
+    final changing = _changing.contains(tool);
+    final link = await _started();
+    final answer = _ask(link, 'tools/call', {
+      'name': tool,
+      'arguments': args,
+    }, changing: changing).future;
+    try {
+      final got = await answer.timeout(patience);
+      _retire(link);
+      return got;
+    } on _Moved {
+      if (!again) rethrow;
+      return _run(tool, args, again: false);
+    } on TimeoutException {
+      _setAside(link);
+      if (changing) {
+        unawaited(_finishLater(link, answer, _titles[tool] ?? tool));
+        return null;
+      }
+      // A reading call that hangs: its server goes, unless a change is
+      // still at work there.
+      answer.ignore();
+      if (!link.waiting.values.any((w) => w.$2)) link.process.kill();
+      rethrow;
+    }
+  }
+
+  /// The conversation is over: its yes to the screen with it.
+  void conversationEnded() => _screenYes = false;
 
   /// LifeOS's tools that drive the screen (`lifeos ekran denetim`): one
   /// yes covers them for the rest of the conversation.
@@ -370,7 +501,22 @@ class McpClient {
   }
 
   void close() {
-    _process?.kill();
-    _reset();
+    final link = _link;
+    if (link == null) return;
+    link.process.kill();
+    _drop(link);
   }
+}
+
+/// One running server, and what is waited for from it: each call's answer,
+/// and whether the call changes something.
+class _Link {
+  _Link(this.process);
+  final Process process;
+  final waiting = <int, (Completer<Map<String, Object?>>, bool)>{};
+}
+
+/// Asked of a server a long change has taken over: to be asked again.
+class _Moved implements Exception {
+  const _Moved();
 }

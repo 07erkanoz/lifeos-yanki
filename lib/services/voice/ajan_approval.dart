@@ -18,6 +18,9 @@ class AjanApprovalAsk {
   /// The MCP server and the tool (its own name) asked about, for "hep izin
   /// ver"; null for a tool that is no server's.
   final String? server, tool;
+
+  /// When it was put to the person: words said before it are no answer.
+  final at = DateTime.now();
   final _done = Completer<bool>();
 
   bool get canAllowAlways => server != null && tool != null;
@@ -53,6 +56,13 @@ class AjanApprovals extends ChangeNotifier {
   int shown = 0;
   AjanApprovalAsk? asking;
 
+  /// Asks one after another: two changing tools called at once each get
+  /// their own answer (22.12.2026: the first was refused unasked).
+  Future<void>? _line;
+
+  /// Counts the times everything waiting was let go ([cancel]).
+  int _round = 0;
+
   /// The person's answer (false when it is not given in [wait]).
   Future<bool?> request(
     String title,
@@ -60,28 +70,35 @@ class AjanApprovals extends ChangeNotifier {
     String? server,
     String? tool,
   }) async {
-    final open = asking;
-    if (open != null && !open._done.isCompleted) open._done.complete(false);
-    final ask = asking = AjanApprovalAsk(
-      title,
-      detail,
-      server: server,
-      tool: tool,
-    );
-    notifyListeners();
-    if (shown == 0) unawaited(_notify(ask));
+    final before = _line, round = _round;
+    final mine = Completer<void>();
+    final line = _line = mine.future;
+    AjanApprovalAsk? ask;
     try {
+      if (before != null) await before;
+      if (round != _round) return false;
+      ask = asking = AjanApprovalAsk(title, detail, server: server, tool: tool);
+      notifyListeners();
+      if (shown == 0) unawaited(_notify(ask));
       return await ask._done.future.timeout(wait, onTimeout: () => false);
     } finally {
-      if (identical(asking, ask)) {
+      if (ask != null && identical(asking, ask)) {
         asking = null;
         notifyListeners();
       }
+      if (identical(_line, line)) _line = null;
+      mine.complete();
     }
   }
 
   void approve(AjanApprovalAsk ask) => _end(ask, true);
-  void cancel([AjanApprovalAsk? ask]) => _end(ask ?? asking, false);
+
+  /// No to [ask]; without one, to the open ask and every one waiting
+  /// behind it (the conversation or its window is over).
+  void cancel([AjanApprovalAsk? ask]) {
+    if (ask == null) _round++;
+    _end(ask ?? asking, false);
+  }
 
   /// Yes, and never ask about this tool again.
   Future<void> allowAlways(AjanApprovalAsk ask) async {
@@ -103,7 +120,7 @@ class AjanApprovals extends ChangeNotifier {
   /// the ask. True when it was taken as the answer.
   bool heard(String said, AjanApprovalAsk? ask) {
     if (ask == null || !identical(asking, ask)) return false;
-    switch (answerIn(said)) {
+    switch (answerIn(said, about: '${ask.tool ?? ''} ${ask.title}')) {
       case true:
         approve(ask);
         return true;
@@ -116,19 +133,48 @@ class AjanApprovals extends ChangeNotifier {
   }
 
   static const _yes = {
-    'evet', 'onayla', 'onaylıyorum', 'onay', 'tamam', 'olur', 'yap',
-    'yes', 'yeah', 'approve', 'confirm', 'okay', 'ok', 'sure',
-    'evet onaylıyorum', 'evet onayla', 'evet yap', 'tamam yap',
-    'yes approve', 'yes confirm', 'yes please', 'go ahead',
+    'evet', 'onayla', 'onaylıyorum', 'onay', 'tamam', 'olur', 'yap', //
+    'tabii', 'tabi', 'elbette', 'aynen',
+    'yes', 'yeah', 'approve', 'confirm', 'okay', 'ok', 'sure', 'ahead',
+  };
+
+  /// Said around a yes, changing nothing in it.
+  static const _around = {
+    'lütfen', 'hemen', 'şimdi', 'hadi', 'haydi', 'ki', 'bunu', 'onu', //
+    'devam', 'et', 'please', 'it', 'now', 'do', 'go', 'that',
+  };
+
+  /// The ask's own act said with the yes ("evet, gönder"): what the tool's
+  /// name or title must hold for each. Another act ("evet, sil" to an SMS)
+  /// is no answer.
+  static final _acts = {
+    for (final MapEntry(:key, :value) in const {
+      'gönder yolla at mesajı mesaj send': 'sms|send|write|gönder',
+      'ara arayın call': 'dial|chat_call|telefonla ara',
+      'ekle kaydet yaz add save': 'add|ekle|put',
+      'sil kaldır delete remove': 'remove|delete|sil|kaldır',
+      'kur yükle install': 'install|kur',
+      'güncelle update': 'update|guncelle|güncelle',
+      'değiştir düzenle change': 'edit|change|_set|değiştir',
+      'çal çaldır ring': 'ring|çaldır',
+      'oynat play': 'play|oynat',
+      'göster yansıt show': 'cast_start|göster',
+      'durdur': 'stop|durdur',
+      'indir download': 'indir|download',
+    }.entries)
+      for (final w in key.split(' ')) w: RegExp(value),
   };
   static const _no = {
-    'hayır', 'vazgeç', 'iptal', 'yapma', 'dur', 'istemiyorum', 'olmaz',
+    'hayır', 'vazgeç', 'iptal', 'yapma', 'dur', 'istemiyorum', 'olmaz', //
     'no', 'cancel', 'stop', "don't", 'nope',
   };
 
-  /// Only a complete, explicit affirmative phrase can grant permission.
+  /// True only for a whole, explicit yes: every word of it is a yes, a
+  /// word around one ("lütfen"), or the asked act itself, named by [about]
+  /// (0.2.1 took "evet" but not "evet, gönder"). False for a no with no
+  /// yes in it; null, no answer, for anything else.
   @visibleForTesting
-  static bool? answerIn(String said) {
+  static bool? answerIn(String said, {String about = ''}) {
     final words = said
         .replaceAll('İ', 'i')
         .replaceAll('I', 'ı')
@@ -138,10 +184,18 @@ class AjanApprovals extends ChangeNotifier {
         .where((w) => w.isNotEmpty)
         .toList();
     if (words.isEmpty || words.length > 6) return null;
-    if (_yes.contains(words.join(' '))) return true;
     final yes = words.any(_yes.contains);
-    final no = words.any(_no.contains);
-    return no && !yes ? false : null;
+    if (yes) {
+      final act = about.replaceAll('İ', 'i').toLowerCase();
+      final whole = words.every(
+        (w) =>
+            _yes.contains(w) ||
+            _around.contains(w) ||
+            (_acts[w]?.hasMatch(act) ?? false),
+      );
+      return whole ? true : null;
+    }
+    return words.any(_no.contains) ? false : null;
   }
 
   /// No window open: the ask as a desktop notification with its buttons

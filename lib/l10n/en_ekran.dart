@@ -282,4 +282,10 @@ const enEkran = <String, String>{
   'Bilgisayar': 'Computer',
   'Bilgisayarı yönetsin': 'Let it run the computer',
   'Yankı ekranı görür, tıklar, yazar ve uygulama açar (LifeOS’un bilgisayar kontrolü). Bir konuşmada ilk ekran işinden önce bir kez onayınızı ister; Plasma da ilk kullanımda ekranı paylaşma izni sorar.': 'Yankı sees the screen, clicks, types and opens apps (LifeOS’s computer control). In a conversation it asks for your approval once, before its first screen action; Plasma also asks for permission to share the screen the first time.',
+  'Bitti: {0}': 'Done: {0}',
+  'Tamamlanamadı: {0}': 'Could not be finished: {0}',
+  'Yazılı soruları Claude Code cevaplar; kurulu değil ya da giriş yapılmamış. Mağaza’dan kurup giriş yapın ya da sorunuzu sesle sorun.':
+      'Claude Code answers written questions; it is not installed or not signed in. Install it from the Store and sign in, or ask by voice.',
+  'Oturum açılınca başlaması kapalı: oturumu yeniden açınca Yankı’yı siz açana kadar dinlemez.':
+      'Starting at login is off: after you sign in again, Yankı does not listen until you open it.',
 };

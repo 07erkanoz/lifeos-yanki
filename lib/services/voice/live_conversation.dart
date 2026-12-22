@@ -326,6 +326,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _clock = null;
     final s = _session;
     _session = null;
+    AjanApprovals.instance.cancel();
+    tools.conversationEnded();
     SpeakerGuard.instance.reset();
     await microphone.close();
     await speaker.clear();
@@ -436,8 +438,14 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       );
       return;
     }
-    // Live's own voice must not come back to it.
-    if (!headphones && (_replying || speaker.playing)) return;
+    // Live's own voice must not come back to it. A turn that waits for the
+    // person's yes has not ended ([_replying] holds): once its words have
+    // been heard, the microphone is the person's.
+    if (!headphones &&
+        (speaker.playing ||
+            (_replying && AjanApprovals.instance.asking == null))) {
+      return;
+    }
     if (_renewing) {
       _buffer(pcm);
       return;
@@ -458,11 +466,39 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _lastActivity = DateTime.now();
   }
 
+  /// Words of the request itself may be written down a moment after its
+  /// tool was called: none of them answers the ask it opened.
+  static const _askSettles = Duration(milliseconds: 800);
+
+  /// Live holds the turn open while a tool waits, so the answer to an ask
+  /// is taken once the person has been quiet this long.
+  static const _answerQuiet = Duration(milliseconds: 1200);
+  Timer? _answered;
+  DateTime _lastHeard = DateTime(0);
+
   void _heard(String text) {
-    _lastActivity = DateTime.now();
-    if (_heardLine == null) _heardAsk = AjanApprovals.instance.asking;
+    final now = _lastActivity = DateTime.now();
+    final ask = AjanApprovals.instance.asking;
+    // Begun after the ask, not the end of a sentence already being said.
+    final fresh =
+        ask != null &&
+        now.difference(ask.at) >= _askSettles &&
+        now.difference(_lastHeard) >= _askSettles;
+    _lastHeard = now;
+    if (fresh && !identical(ask, _heardAsk)) {
+      // The first words after the ask: a line of their own.
+      _heardLine?.text = _heardLine!.text.trim();
+      _heardLine = null;
+      _heardAsk = ask;
+    }
     final l = _heardLine ??= _line('avukat');
     l.text += text;
+    if (_heardAsk != null) {
+      _answered?.cancel();
+      _answered = Timer(_answerQuiet, () {
+        AjanApprovals.instance.heard(l.text, _heardAsk);
+      });
+    }
     if (!_replying) _set(LiveState.thinking);
     notifyListeners();
   }
@@ -491,6 +527,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _saidLine?.text = _saidLine!.text.trim();
     _heardLine = _saidLine = null;
     _heardAsk = null;
+    _answered?.cancel();
+    _answered = null;
   }
 
   void _turnComplete(LiveSession s) {

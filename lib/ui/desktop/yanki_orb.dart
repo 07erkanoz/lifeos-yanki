@@ -330,30 +330,33 @@ class _YankiOrbState extends State<YankiOrb>
   /// "Evet" said aloud answers it too.
   Widget _ask(AjanApprovalAsk ask) {
     final a = AjanApprovals.instance;
-    Widget button(String text, VoidCallback onTap, {bool main = false}) =>
-        Padding(
-          padding: const EdgeInsets.only(right: 6),
-          child: SizedBox(
-            height: 26,
-            child: main
-                ? FilledButton(
-                    onPressed: onTap,
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      textStyle: const TextStyle(fontSize: 12),
-                    ),
-                    child: Text(text),
-                  )
-                : OutlinedButton(
-                    onPressed: onTap,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      textStyle: const TextStyle(fontSize: 12),
-                    ),
-                    child: Text(text),
-                  ),
-          ),
-        );
+    Widget button(
+      String text,
+      VoidCallback onTap, {
+      bool main = false,
+    }) => Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: SizedBox(
+        height: 26,
+        child: main
+            ? FilledButton(
+                onPressed: onTap,
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  textStyle: const TextStyle(fontFamily: 'Inter', fontSize: 12),
+                ),
+                child: Text(text),
+              )
+            : OutlinedButton(
+                onPressed: onTap,
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  textStyle: const TextStyle(fontFamily: 'Inter', fontSize: 12),
+                ),
+                child: Text(text),
+              ),
+      ),
+    );
     return Semantics(
       container: true,
       liveRegion: true,
@@ -367,6 +370,16 @@ class _YankiOrbState extends State<YankiOrb>
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+          ),
+          // Whom and what: a yes to "SMS gönder" alone says neither.
+          Tooltip(
+            message: ask.detail,
+            child: Text(
+              ask.detail.replaceAll('\n', ' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11.5),
+            ),
           ),
           Text(
             ajan.settings.onlyMe

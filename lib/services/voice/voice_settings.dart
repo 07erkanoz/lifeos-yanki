@@ -110,7 +110,9 @@ class VoiceSettings {
           language: '${json['dil'] ?? 'sistem'}',
           claudeModel: '${json['claude_model'] ?? ''}',
           claudeEffort: '${json['claude_efor'] ?? 'medium'}',
-          opening: openings.contains(json['acilis']) ? '${json['acilis']}' : 'kure',
+          opening: openings.contains(json['acilis'])
+              ? '${json['acilis']}'
+              : 'kure',
           onlyMe: json['yalniz_ben'] == true,
           heardLog: json['duyulanlari_yaz'] == true,
         )
@@ -203,6 +205,7 @@ Future<String> askFolio(
   void Function(AiEvent event)? onEvent,
   AiProvider? only,
   AiThread? thread,
+  Future<void>? cancel,
 }) async {
   final settings = await AiSettings.load();
   if (!settings.enabled || !settings.consented) {
@@ -218,6 +221,7 @@ Future<String> askFolio(
     tier: AiTier.normal,
     onEvent: onEvent,
     thread: thread,
+    cancel: cancel,
   );
 }
 

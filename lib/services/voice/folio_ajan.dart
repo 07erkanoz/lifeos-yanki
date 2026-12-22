@@ -247,7 +247,12 @@ class FolioAjan extends ChangeNotifier {
     brain: (q, conversation) async {
       final claude = this.claude;
       if (claude == null) return 'Claude bağlı değil; bu işi kendin yap.';
-      return askFolio(q, only: claude, thread: voiceThread(conversation));
+      return askFolio(
+        q,
+        only: claude,
+        thread: voiceThread(conversation),
+        cancel: codex.ended,
+      );
     },
   )..addListener(notifyListeners);
 
@@ -541,7 +546,14 @@ class FolioAjan extends ChangeNotifier {
     }
     final provider = await AiRelay.usable(settings);
     if (provider == null) {
-      return 'Claude Code kurulu ya da oturum açık değil; bu işi kendin yap.';
+      // Read by the person, not by a model.
+      throw AiFailure(
+        l(
+          'Yazılı soruları Claude Code cevaplar; kurulu değil ya da giriş '
+          'yapılmamış. Mağaza’dan kurup giriş yapın ya da sorunuzu sesle '
+          'sorun.',
+        ),
+      );
     }
     return AiAssistant.ask(
       provider,

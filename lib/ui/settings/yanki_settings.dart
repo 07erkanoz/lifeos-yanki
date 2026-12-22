@@ -411,9 +411,12 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
               _switch(
                 l('Sesle aç'),
                 l(
-                  '“Merhaba Yankı” ya da “Yankı açıl” denince açılır. Bu '
-                  'bilgisayarda tanınır (Vosk), hiçbir şey dışarı gitmez.',
-                ),
+                      '“Merhaba Yankı” ya da “Yankı açıl” denince açılır. Bu '
+                      'bilgisayarda tanınır (Vosk), hiçbir şey dışarı gitmez.',
+                    ) +
+                    (s.wake && _autostart == false
+                        ? ' ${l('Oturum açılınca başlaması kapalı: oturumu yeniden açınca Yankı’yı siz açana kadar dinlemez.')}'
+                        : ''),
                 s.wake,
                 (v) => ajan.saveSettings(s.copyWith(wake: v)),
               ),
@@ -449,7 +452,9 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                 VoicePrint.instance.taught
                     ? l('Tanıtıldı. Sesiniz değiştiyse yeniden tanıtın.')
                     : s.onlyMe
-                    ? l('Ses izi yüklenemedi. Sesli kullanım için sesinizi yeniden tanıtın veya “Yalnız benim sesim”i kapatın.')
+                    ? l(
+                        'Ses izi yüklenemedi. Sesli kullanım için sesinizi yeniden tanıtın veya “Yalnız benim sesim”i kapatın.',
+                      )
                     : l('Henüz tanıtılmadı.'),
                 Row(
                   mainAxisSize: MainAxisSize.min,

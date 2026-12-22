@@ -13,6 +13,7 @@ import '../../l10n/dil.dart';
 import '../platform/app_directories.dart';
 
 import 'live_audio.dart';
+import 'mic_watch.dart';
 import 'voice_print.dart';
 import 'vosk.dart';
 
@@ -94,6 +95,15 @@ class WakeWord {
 
   bool get on => _wanted;
 
+  late final _watch = MicWatch(_reopen);
+
+  Future<void> _reopen() async {
+    if (!_wanted || state.value == WakeState.paused) return;
+    unawaited(_log('mikrofon yeniden açılıyor'));
+    await _closeMicrophone();
+    await start();
+  }
+
   Future<Directory> _dir() async {
     final d = Directory(
       '${(await supportDirectory()).path}'
@@ -155,10 +165,15 @@ class WakeWord {
   /// while the log was on: taken out of the log once it is turned off.
   Future<void> _forgetHeard() => _logging = _logging.then((_) async {
     try {
-      final f = File('${(await _dir()).path}${Platform.pathSeparator}duyulan.log');
+      final f = File(
+        '${(await _dir()).path}${Platform.pathSeparator}duyulan.log',
+      );
       if (!await f.exists()) return;
       final lines = await f.readAsLines();
-      final kept = [for (final x in lines) if (!x.contains(' duydu ')) x];
+      final kept = [
+        for (final x in lines)
+          if (!x.contains(' duydu ')) x,
+      ];
       if (kept.length != lines.length) {
         await f.writeAsString(kept.isEmpty ? '' : '${kept.join('\n')}\n');
       }
@@ -196,11 +211,14 @@ class WakeWord {
       state.value = WakeState.failed;
       message.value = '$e';
       unawaited(_log('başlamadı: $e'));
+      // The model could not come down (no network yet at login).
+      if (_wanted) _watch.failed();
     }
   }
 
   Future<void> stop() async {
     _wanted = false;
+    _watch.stop();
     await _closeMicrophone();
     _recognizer?.close();
     _recognizer = null;
@@ -211,7 +229,15 @@ class WakeWord {
 
   /// A conversation takes the microphone: listening stops.
   Future<void> pause() async {
-    if (_in == null) return;
+    // Also between two tries: a retry must not take the microphone from
+    // the conversation.
+    _watch.stop();
+    if (_in == null) {
+      if (_wanted && state.value == WakeState.failed) {
+        state.value = WakeState.paused;
+      }
+      return;
+    }
     await _closeMicrophone();
     state.value = WakeState.paused;
   }
@@ -234,6 +260,7 @@ class WakeWord {
       );
       recorder.startStreamingData();
       state.value = WakeState.listening;
+      _watch.opened();
       unawaited(_log('dinliyor (eşik $threshold)'));
       // Nothing from the microphone after a few seconds: said, not silent.
       Timer(const Duration(seconds: 4), () {
@@ -246,6 +273,7 @@ class WakeWord {
       state.value = WakeState.failed;
       message.value = l('Mikrofon açılamadı: {0}', [e]);
       unawaited(_log('mikrofon açılamadı: $e'));
+      if (_wanted) _watch.failed();
     }
   }
 
@@ -265,7 +293,8 @@ class WakeWord {
   void _piece(Uint8List pcm) {
     final r = _recognizer;
     if (r == null) return;
-    _pieces++;
+    if (_pieces++ == 0) message.value = '';
+    _watch.piece();
     _recent.addPcm(pcm);
     final (heard, ended, confidence, span) = r.feed(pcm);
     final wake = phrases.any(

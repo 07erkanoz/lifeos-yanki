@@ -24,6 +24,9 @@ abstract class LiveToolBox {
 
   /// What the summaries cost, dollars.
   double get spent => 0;
+
+  /// The conversation is over ([ToolHost.conversationEnded]).
+  void conversationEnded() {}
 }
 
 /// Folio's own tools for Live, the way AvukatOS Asistan (`canli_araclar.dart`)
@@ -112,6 +115,9 @@ class FolioLiveTools implements LiveToolBox {
 
   @override
   double get spent => _spent;
+
+  @override
+  void conversationEnded() => _ready?.conversationEnded();
 
   Future<Map<String, Map<String, Object?>>> _tools() async {
     if (_all case final all?) return all;
@@ -535,6 +541,9 @@ class BrainOnlyTools implements LiveToolBox {
   }) async => name == FolioLiveTools.brainTool
       ? {'sonuc': await brain('${args['soru'] ?? ''}')}
       : {'hata': 'Bu araç yok: $name'};
+
+  @override
+  void conversationEnded() {}
 
   @override
   String get remembered => '';
