@@ -67,6 +67,57 @@ class McpClient {
         !tool.startsWith('chat_');
   }
 
+  /// Every change is asked about (Settings › Onay › Her değişiklikte);
+  /// otherwise only what [asks] names.
+  static bool everyChange = false;
+
+  /// LifeOS's changing tools that run without asking: what they do is seen
+  /// at once and undone as easily, and the screen's are run only where the
+  /// person turned the computer's control on. A tool not named here (a
+  /// deletion, an installation, a setting, a server, a message, a call…,
+  /// or one a later LifeOS adds) asks.
+  static const _lifeosFree = {
+    'app_open',
+    'brightness_set',
+    'session_lock',
+    'agenda_add',
+    'agenda_edit',
+    'phone_call_control',
+    'nearby_ring',
+    'cast_start',
+    'cast_stop',
+    'tv_play',
+  };
+
+  /// Whether [tool] of [server], a changing one, waits for the person's yes:
+  /// what cannot be taken back or reaches someone else (24.12.2026: "her
+  /// şeyde onay almamalı"; Yankı asked before opening a web site).
+  static bool asks(
+    McpServerConfig server,
+    String tool, {
+    bool destructive = false,
+    bool marked = true,
+  }) {
+    if (!server.approve) return false;
+    if (everyChange) return true;
+    if (server.id == McpServers.lifeosId) {
+      return !_lifeosFree.contains(tool) && !tool.startsWith('screen_');
+    }
+    if (server.id == McpServers.folioId) return destructive;
+    // Another server: only what it says itself can be undone runs unasked.
+    return destructive || !marked;
+  }
+
+  bool _asks(String tool) => asks(
+    server,
+    tool,
+    destructive: _destructive.contains(tool),
+    marked: _marked.contains(tool),
+  );
+
+  /// The tools that say of themselves that they destroy nothing.
+  final _marked = <String>{};
+
   bool _always(String tool) =>
       mayAllowAlways(server, tool, destructive: _destructive.contains(tool));
 
@@ -300,17 +351,17 @@ class McpClient {
       final listed = (r['result'] as Map?)?['tools'];
       _changing.clear();
       _destructive.clear();
+      _marked.clear();
       _titles.clear();
       final tools = <Map<String, Object?>>[];
-      final asks = server.approve;
       for (final t in listed is List ? listed : const []) {
         if (t is! Map || t['name'] is! String) continue;
         final name = t['name'] as String;
         final changing = changes(t, trusted: server.builtIn);
         if (changing) _changing.add(name);
-        if ((t['annotations'] as Map?)?['destructiveHint'] == true) {
-          _destructive.add(name);
-        }
+        final destructive = (t['annotations'] as Map?)?['destructiveHint'];
+        if (destructive == true) _destructive.add(name);
+        if (destructive == false) _marked.add(name);
         _titles[name] = '${t['title'] ?? name}';
         final said = '${t['description'] ?? ''}';
         tools.add({
@@ -318,9 +369,9 @@ class McpClient {
           'title': t['title'] ?? name,
           'description': server.prefix.isEmpty
               ? said
-              : changing && asks && !_free(name)
-              ? '${server.name}: $said Değişiklik yapar: önce kullanıcıya ne '
-                    'yapacağını tek cümleyle söyle ve aracı çağır; araç '
+              : changing && _asks(name) && !_free(name)
+              ? '${server.name}: $said Onay ister: ne yapacağını tek '
+                    'cümleyle söyle ve aracı hemen çağır; araç '
                     'kullanıcının "evet" demesini ya da onaylamasını bekler. '
                     'Onaylanmazsa yeniden deneme.'
               : '${server.name}: $said',
@@ -363,8 +414,8 @@ class McpClient {
         'aciklama': '${server.name} içinde bu adla bir araç yok.',
       });
     }
-    if (server.approve &&
-        _changing.contains(bare) &&
+    if (_changing.contains(bare) &&
+        _asks(bare) &&
         !_free(bare) &&
         !(_screenYes && screenControl(bare))) {
       final yes = await approve?.call(

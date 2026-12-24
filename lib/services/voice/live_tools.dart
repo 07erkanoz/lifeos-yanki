@@ -25,6 +25,9 @@ abstract class LiveToolBox {
   /// What the summaries cost, dollars.
   double get spent => 0;
 
+  /// Pictures the last calls gave, as data URLs, taken once.
+  List<String> takeImages() => const [];
+
   /// The conversation is over ([ToolHost.conversationEnded]).
   void conversationEnded() {}
 }
@@ -97,7 +100,24 @@ class FolioLiveTools implements LiveToolBox {
     'lifeos_phone_sms',
     'lifeos_chat_write',
     'lifeos_nearby_ring',
+    // The computer itself, the screen as LifeOS lists it: looking each one
+    // up with [findTool] first made every step a turn longer.
+    'lifeos_app_open',
+    'lifeos_windows',
+    'lifeos_screen_elements',
+    'lifeos_screen_shot',
+    'lifeos_screen_click',
+    'lifeos_screen_type',
+    'lifeos_screen_key',
+    'lifeos_screen_scroll',
+    'lifeos_screen_batch',
   };
+
+  /// The screen's answers are given as they are: a summary loses the
+  /// numbers its elements are reached by, and takes a second or two.
+  static bool _asItIs(String name) =>
+      name.contains('screen_') || name.endsWith('app_open');
+  static const _mostOfScreen = 12000;
 
   /// Put before the lawyer in the AI panel: there is no panel here.
   static const _panelOnly = {'bulgu_oner', 'taslak_oner'};
@@ -222,7 +242,9 @@ class FolioLiveTools implements LiveToolBox {
         'Ağır işler için avukatın yapay zekâ programına (Claude Code, Codex, '
         'Antigravity ya da API) sorar: dilekçe ya da belge taslağı, birçok '
         'evrakı okuyup değerlendirme, uzun hukuki inceleme. Kısa sorular için '
-        'önce araçları kullan; bu birkaç dakika sürebilir.',
+        'önce araçları kullan; bu birkaç dakika sürebilir. Ekrana '
+        'dokunamaz: site ya da uygulama açma, tıklama, yazma ve ayar için '
+        'kullanma.',
     'parametersJsonSchema': {
       'type': 'object',
       'properties': {
@@ -256,11 +278,7 @@ class FolioLiveTools implements LiveToolBox {
     if (!all.containsKey(name)) {
       return {'hata': 'böyle bir araç yok; önce $findTool ile ara'};
     }
-    final out = await _ready!.call(name, args);
-    // Live's tool answers are text: a screenshot is read through the
-    // element list beside it, its picture let go.
-    _ready!.takeImages();
-    return _shorten(name, out, question);
+    return _answered(name, await _ready!.call(name, args), question);
   }
 
   static String _fold(String s) => s
@@ -379,9 +397,27 @@ class FolioLiveTools implements LiveToolBox {
     while (_promoted.length > _mostPromoted) {
       _promoted.remove(_promoted.first);
     }
-    final out = await _ready!.call(name, given);
-    _ready!.takeImages();
-    return _shorten(name, out, question);
+    return _answered(name, await _ready!.call(name, given), question);
+  }
+
+  Future<Map<String, Object?>> _answered(
+    String name,
+    String out,
+    String question,
+  ) async {
+    _images.addAll(_ready!.takeImages());
+    return _asItIs(name)
+        ? {'sonuc': _cut(out, _mostOfScreen)}
+        : _shorten(name, out, question);
+  }
+
+  final _images = <String>[];
+
+  @override
+  List<String> takeImages() {
+    final out = [..._images];
+    _images.clear();
+    return out;
   }
 
   String _keep(String title, String text) {
@@ -541,6 +577,9 @@ class BrainOnlyTools implements LiveToolBox {
   }) async => name == FolioLiveTools.brainTool
       ? {'sonuc': await brain('${args['soru'] ?? ''}')}
       : {'hata': 'Bu araç yok: $name'};
+
+  @override
+  List<String> takeImages() => const [];
 
   @override
   void conversationEnded() {}

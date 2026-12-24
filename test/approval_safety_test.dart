@@ -6,6 +6,7 @@ import 'package:lifeos_yanki/services/voice/ajan_approval.dart';
 import 'package:lifeos_yanki/services/voice/codex_conversation.dart';
 import 'package:lifeos_yanki/services/voice/speaker_guard.dart';
 import 'package:lifeos_yanki/services/voice/speech_gate.dart';
+import 'package:lifeos_yanki/services/voice/voice_print.dart';
 
 class _Detector implements SpeechDetector {
   bool speaking = true;
@@ -26,8 +27,8 @@ void main() {
   test(
     'speech after a boundary is queued and independently verified',
     () async {
-      final first = Completer<bool?>();
-      final second = Completer<bool?>();
+      final first = Completer<SpeakerVerdict>();
+      final second = Completer<SpeakerVerdict>();
       final results = [first, second];
       final guard = SpeakerGuard.forTest((_) => results.removeAt(0).future)
         ..wanted = true
@@ -44,18 +45,18 @@ void main() {
       }
       feed(0);
       expect(sent, isEmpty);
-      first.complete(true);
+      first.complete(SpeakerVerdict.mine);
       await Future<void>.delayed(Duration.zero);
       expect(sent, [...List.filled(10, 1), 0]);
       expect(results, isEmpty);
-      second.complete(true);
+      second.complete(SpeakerVerdict.mine);
       await Future<void>.delayed(Duration.zero);
       expect(sent, [...List.filled(10, 1), 0, ...List.filled(10, 2), 0]);
     },
   );
 
-  test('short input waits for 700 ms, then still needs a match', () async {
-    for (final match in [true, false, null]) {
+  test('short input waits for 700 ms, then is judged', () async {
+    for (final match in SpeakerVerdict.values) {
       final lengths = <int>[];
       final guard =
           SpeakerGuard.forTest((samples) async {
@@ -74,7 +75,11 @@ void main() {
       feed(0);
       await Future<void>.delayed(Duration.zero);
       expect(lengths, [11200]);
-      expect(sent.contains(1), match == true);
+      expect(
+        sent.contains(1),
+        // Too short to tell, in a conversation the person opened: taken.
+        match == SpeakerVerdict.mine || match == SpeakerVerdict.unsure,
+      );
     }
   });
 

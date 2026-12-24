@@ -37,6 +37,8 @@ class _HeldTools implements LiveToolBox {
   double get spent => 0;
 
   @override
+  List<String> takeImages() => const [];
+  @override
   void conversationEnded() {}
 }
 

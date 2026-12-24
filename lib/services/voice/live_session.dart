@@ -19,10 +19,24 @@ class LiveSession {
     Future<WebSocket> Function(String, Map<String, String>)? connect,
   }) : _connect = connect ?? _socket;
 
-  static const model = String.fromEnvironment(
-    'FOLIO_LIVE_MODEL',
-    defaultValue: 'gemini-3.8-live',
-  );
+  static const standard = 'gemini-3.8-live',
+      thinker = 'gemini-3.8-live-extended-thinking';
+
+  /// The Live models the settings offer, and what they are called there.
+  static const models = {
+    standard: 'Gemini 3.8 Live',
+    thinker: 'Gemini 3.8 Live · Extended Thinking',
+  };
+
+  /// Gemini's ready voices (Google's list, 24.12.2026).
+  static const voices = [
+    'Achernar', 'Achird', 'Algenib', 'Algieba', 'Alnilam', 'Aoede', //
+    'Autonoe', 'Callirrhoe', 'Charon', 'Despina', 'Enceladus', 'Erinome',
+    'Fenrir', 'Gacrux', 'Iapetus', 'Kore', 'Laomedeia', 'Leda', 'Orus',
+    'Puck', 'Pulcherrima', 'Rasalgethi', 'Sadachbia', 'Sadaltager',
+    'Schedar', 'Sulafat', 'Umbriel', 'Vindemiatrix', 'Zephyr',
+    'Zubenelgenubi',
+  ];
 
   static const address =
       'wss://generativelanguage.googleapis.com/ws/'
@@ -45,24 +59,40 @@ class LiveSession {
 
   bool get open => _ws != null && !_closed;
 
-  /// The setup message, apart for the tests.
+  /// The setup message, apart for the tests. [plain]: without what a model
+  /// may not know (the language, words to listen for).
   static Map<String, Object?> setup({
     required String instruction,
     required List<Map<String, Object?>> tools,
     bool webSearch = false,
     String voice = '',
+    String model = standard,
+    String thinking = 'low',
+    bool eager = false,
+    String language = '',
+    List<String> words = const [],
+    bool plain = false,
   }) => {
     'setup': {
       'model': 'models/$model',
       'generationConfig': {
         'responseModalities': ['AUDIO'],
-        // Native audio chooses the language itself; a language code is not
-        // taken.
-        if (voice.isNotEmpty)
+        // Only the extended model takes a thinking level; the other thinks
+        // as it sees fit and refuses the setting.
+        if (model == thinker)
+          'thinkingConfig': {
+            'thinkingLevel': const {'low', 'medium', 'high'}.contains(thinking)
+                ? thinking
+                : 'low',
+          },
+        if (voice.isNotEmpty || (language.isNotEmpty && !plain))
           'speechConfig': {
-            'voiceConfig': {
-              'prebuiltVoiceConfig': {'voiceName': voice},
-            },
+            if (voice.isNotEmpty)
+              'voiceConfig': {
+                'prebuiltVoiceConfig': {'voiceName': voice},
+              },
+            // Without it a ready voice reads as an English speaker would.
+            if (language.isNotEmpty && !plain) 'languageCode': language,
           },
       },
       'systemInstruction': {
@@ -74,13 +104,19 @@ class LiveSession {
         if (webSearch) {'googleSearch': <String, Object?>{}},
         if (tools.isNotEmpty) {'functionDeclarations': tools},
       ],
-      // A television or a talk across the room is not a question.
+      // Low: a television or a talk across the room is not a question.
+      // High: a quiet voice or a far microphone is heard.
       'realtimeInputConfig': {
         'automaticActivityDetection': {
-          'startOfSpeechSensitivity': 'START_SENSITIVITY_LOW',
+          'startOfSpeechSensitivity': eager
+              ? 'START_SENSITIVITY_HIGH'
+              : 'START_SENSITIVITY_LOW',
         },
       },
-      'inputAudioTranscription': <String, Object?>{},
+      'inputAudioTranscription': <String, Object?>{
+        if (language.isNotEmpty && !plain) 'languageCodes': [language],
+        if (words.isNotEmpty && !plain) 'customVocabulary': words,
+      },
       'outputAudioTranscription': <String, Object?>{},
     },
   };
@@ -91,6 +127,12 @@ class LiveSession {
     List<Map<String, Object?>> tools = const [],
     bool webSearch = false,
     String voice = '',
+    String model = standard,
+    String thinking = 'low',
+    bool eager = false,
+    String language = '',
+    List<String> words = const [],
+    bool plain = false,
   }) async {
     const patience = Duration(seconds: 20);
     final connecting = _connect(address, {'x-goog-api-key': key});
@@ -108,6 +150,7 @@ class LiveSession {
         l('bağlantı kapandı ({0})', [
           '${ws.closeCode ?? ''} ${ws.closeReason ?? ''}'.trim(),
         ]),
+        code: ws.closeCode,
       ),
       onError: (Object e) => _end(l('bağlantı hatası: {0}', [e])),
       cancelOnError: true,
@@ -118,6 +161,12 @@ class LiveSession {
         tools: tools,
         webSearch: webSearch,
         voice: voice,
+        model: model,
+        thinking: thinking,
+        eager: eager,
+        language: language,
+        words: words,
+        plain: plain,
       ),
     );
     try {
@@ -142,6 +191,13 @@ class LiveSession {
         'data': base64Encode(pcm),
         'mimeType': 'audio/pcm;rate=$inputRate',
       },
+    },
+  });
+
+  /// A picture for the model to look at (a screenshot), [mime] as it is.
+  void sendImage(String base64, String mime) => _send({
+    'realtimeInput': {
+      'video': {'data': base64, 'mimeType': mime},
     },
   });
 
@@ -213,10 +269,12 @@ class LiveSession {
     if (content['turnComplete'] == true) events.turnComplete?.call();
   }
 
-  void _end(String why) {
+  void _end(String why, {int? code}) {
     if (_closed) return;
     _closed = true;
-    if (!_ready.isCompleted) _ready.completeError(LiveFailure(why));
+    if (!_ready.isCompleted) {
+      _ready.completeError(LiveFailure(why, code: code));
+    }
     events.closed?.call(why);
   }
 
@@ -236,8 +294,12 @@ class LiveToolCall {
 }
 
 class LiveFailure implements Exception {
-  const LiveFailure(this.message);
+  const LiveFailure(this.message, {this.code});
   final String message;
+
+  /// The socket's close code; 1007, the setup held something the model does
+  /// not take.
+  final int? code;
   @override
   String toString() => message;
 }

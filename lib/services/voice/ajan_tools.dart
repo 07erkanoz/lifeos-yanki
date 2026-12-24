@@ -60,8 +60,18 @@ class AjanToolHost implements ToolHost {
     return [...AjanGeneralTools.declarations, for (final l in listed) ...l];
   }
 
+  /// Before Yankı works on the desktop itself: its own full screen goes out
+  /// of the way (main.dart), or it would be all there is to see and click.
+  static Future<void> Function()? beforeDesktop;
+
+  static bool worksOnDesktop(String name) =>
+      name == 'site_ac' ||
+      name == 'lifeos_app_open' ||
+      name.startsWith('lifeos_screen_');
+
   @override
   Future<String> call(String name, Map<String, Object?> args) async {
+    if (worksOnDesktop(name)) await beforeDesktop?.call();
     if (AjanGeneralTools.names.contains(name)) {
       return jsonEncode(await _general.call(name, args));
     }

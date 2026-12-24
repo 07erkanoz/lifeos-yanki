@@ -42,9 +42,65 @@ class WakeWord {
   /// The last thing heard, its words' confidences and length (Settings).
   final lastHeard = ValueNotifier<String>('');
 
-  /// The phrases that wake it; "merhaba ajan" for a voice whose "ajan
-  /// açıl" the model hears badly.
-  List<String> phrases = const ['merhaba yankı', 'yankı açıl', 'ajan açıl'];
+  /// What the person calls Yankı, as the model writes words (lower case).
+  String _name = 'yankı';
+
+  /// The phrases that wake it.
+  List<String> phrases = phrasesFor('yankı');
+
+  static List<String> phrasesFor(String name) => [
+    'merhaba $name',
+    'hey $name',
+    '$name açıl',
+  ];
+
+  /// [name] as Vosk's words are written: Turkish lower case, letters only.
+  static String wordsOf(String name) => name
+      .replaceAll('İ', 'i')
+      .replaceAll('I', 'ı')
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-zçğıöşüâîû ]'), ' ')
+      .replaceAll('â', 'a')
+      .replaceAll('î', 'i')
+      .replaceAll('û', 'u')
+      .trim()
+      .replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Yankı is called [name] from now on: listened for at once.
+  set name(String name) {
+    final words = wordsOf(name);
+    if (words.isEmpty || words == _name) return;
+    _name = words;
+    phrases = phrasesFor(words);
+    if (_recognizer == null) return;
+    // Made again with the new words by the next start.
+    unawaited(() async {
+      final wanted = _wanted;
+      await stop();
+      if (wanted) await start();
+    }());
+  }
+
+  /// Which words of [name] the model on this computer does not know, so
+  /// that they can never be heard; null while the model is not here.
+  Future<List<String>?> unknownWords(String name) async {
+    final v = Vosk.load();
+    if (v == null) return null;
+    final d = await _dir();
+    final path = '${d.path}${Platform.pathSeparator}$_model';
+    if (_modelPtr == null && !await Directory(path).exists()) return null;
+    final own = _modelPtr;
+    final m = own ?? v.model(path);
+    try {
+      return [
+        for (final w in wordsOf(name).split(' '))
+          if (w.isNotEmpty && !v.knows(m, w)) w,
+      ];
+    } finally {
+      if (own == null) v.freeModel(m);
+    }
+  }
+
   double threshold = voskThresholds['orta']!;
   VoidCallback? onWake;
 
@@ -305,6 +361,7 @@ class WakeWord {
         voiced: span,
         confidence: confidence,
         threshold: threshold,
+        leads: onlyMe,
       ),
     );
     if (ended && heard.trim().isNotEmpty) {
@@ -323,25 +380,60 @@ class WakeWord {
     final now = DateTime.now();
     if (now.difference(_lastWake).inMilliseconds < 2000) return;
     _lastWake = now;
+    // Vosk says the phrase ended only after the silence behind it: the
+    // stretch is taken from well before it, and [VoicePrint] leaves the
+    // silence out. (Until 0.2.2 the silence was judged and the phrase's
+    // beginning was not.)
     final said = _recent.last(
-      Duration(milliseconds: ((span + .4) * 1000).round().clamp(900, 4000)),
+      Duration(milliseconds: ((span + 1.6) * 1000).round().clamp(2000, 5000)),
     );
     _recent.clear();
     unawaited(_wakeIfMine(said));
   }
 
+  /// A wake phrase it could not be told whose it was, and when.
+  Float32List? _unsure;
+  DateTime _unsureAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _again = Duration(seconds: 12);
+
   /// The wake phrase was said: by the person taught, when only they may
-  /// wake Yankı.
+  /// wake Yankı. One that cannot be told is not refused for good: said
+  /// again, both are judged together, twice as much of the voice.
   Future<void> _wakeIfMine(Float32List said) async {
     if (onlyMe) {
-      final mine = await VoicePrint.instance.check(said);
-      if (mine != true) {
-        lastHeard.value = mine == null
-            ? l('Ses doğrulanamadı. Ayarlar’dan ses izinizi kontrol edin.')
-            : l('Başka bir ses: açılmadı.');
-        unawaited(_log(lastHeard.value));
+      final print = VoicePrint.instance;
+      var verdict = await print.judge(said);
+      final before = _unsure;
+      _unsure = null;
+      if (verdict == SpeakerVerdict.unsure) {
+        if (before != null && DateTime.now().difference(_unsureAt) < _again) {
+          verdict = await print.judge(
+            Float32List.fromList([...before, ...said]),
+          );
+        }
+        if (verdict == SpeakerVerdict.unsure) {
+          _unsure = said;
+          _unsureAt = DateTime.now();
+        }
+      }
+      final score = print.last;
+      final told = score == null
+          ? ''
+          : ' (${score.$1.toStringAsFixed(2)} · '
+                '${score.$2.toStringAsFixed(1)} sn)';
+      if (verdict != SpeakerVerdict.mine) {
+        lastHeard.value = switch (verdict) {
+          SpeakerVerdict.unsure => l(
+            'Sesinizi tam seçemedim; bir kez daha söyleyin.',
+          ),
+          SpeakerVerdict.other => l('Başka bir ses: açılmadı.'),
+          _ => l('Ses izi okunamadı. Ayarlar’dan sesinizi yeniden tanıtın.'),
+        };
+        unawaited(_log('${lastHeard.value}$told'));
+        if (verdict == SpeakerVerdict.unsure) unawaited(chime(low: true));
         return;
       }
+      unawaited(_log('ses izi tuttu$told'));
     }
     await _woken();
   }
@@ -353,11 +445,14 @@ class WakeWord {
     onWake?.call();
   }
 
-  /// A short two-tone "dıt-dıt": it heard and is listening.
-  Future<void> chime() async {
+  AudioSource? _lowChime;
+
+  /// A short two-tone "dıt-dıt": it heard and is listening. [low], the same
+  /// falling: it heard but did not open, say it again.
+  Future<void> chime({bool low = false}) async {
     try {
       await LiveSpeaker.prepare();
-      if (_chime == null) {
+      if ((low ? _lowChime : _chime) == null) {
         const rate = 16000;
         final n = (rate * .09).round(), gap = (rate * .04).round();
         final b = ByteData((2 * n + gap) * 2);
@@ -373,14 +468,15 @@ class WakeWord {
           }
         }
 
-        tone(0, 880);
-        tone(n + gap, 1320);
-        _chime = await SoLoud.instance.loadMem(
-          'folio-chime.wav',
+        tone(0, low ? 660 : 880);
+        tone(n + gap, low ? 440 : 1320);
+        final made = await SoLoud.instance.loadMem(
+          low ? 'yanki-low-chime.wav' : 'folio-chime.wav',
           wav(b.buffer.asUint8List(), rate),
         );
+        low ? _lowChime = made : _chime = made;
       }
-      SoLoud.instance.play(_chime!);
+      SoLoud.instance.play(low ? _lowChime! : _chime!);
       await Future<void>.delayed(const Duration(milliseconds: 260));
     } catch (_) {}
   }

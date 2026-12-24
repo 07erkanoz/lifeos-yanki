@@ -10,6 +10,8 @@ import '../platform/app_directories.dart';
 
 import '../ai/ai_assistant.dart';
 import 'live_conversation.dart';
+import 'live_session.dart';
+import 'yanki_name.dart';
 
 /// Folio Ajan's voice, as this computer's lawyer set it: off until they
 /// turn it on. Kept on this computer only (a microphone and a loudspeaker
@@ -19,7 +21,6 @@ class VoiceSettings {
     this.on = false,
     this.headphones = false,
     this.voice = '',
-    this.codexVoice = '',
     this.codexModel = '',
     this.codexEffort = 'low',
     this.handOn = true,
@@ -27,6 +28,7 @@ class VoiceSettings {
     this.skin = 'yanki',
     this.city = '',
     this.tray = true,
+    this.shrink = true,
     this.voiceClose = true,
     this.language = 'sistem',
     this.claudeModel = '',
@@ -34,7 +36,36 @@ class VoiceSettings {
     this.opening = 'kure',
     this.onlyMe = false,
     this.heardLog = false,
+    this.name = '',
+    this.strictness = 'denge',
+    this.provider = 'oto',
+    this.fast = true,
+    this.askAll = false,
+    this.geminiModel = LiveSession.standard,
+    this.geminiThinking = 'low',
+    this.geminiEar = 'dusuk',
   });
+
+  /// What the person calls Yankı; empty, Yankı ([YankiName]).
+  final String name;
+
+  /// How strictly a voice is taken for the person's ([SpeakerStrictness]).
+  final String strictness;
+
+  /// Whose voice: 'oto' (Codex where it is signed in, else Gemini),
+  /// 'codex' or 'gemini'.
+  final String provider;
+  static const providers = ['oto', 'codex', 'gemini'];
+
+  /// Codex's quicker tier.
+  final bool fast;
+
+  /// A yes before every change, not only what cannot be taken back.
+  final bool askAll;
+
+  /// Gemini Live's model, its thinking (only the extended one takes it) and
+  /// how readily it takes a sound for speech ('dusuk', 'yuksek').
+  final String geminiModel, geminiThinking, geminiEar;
 
   /// How "Merhaba Yankı" opens Yankı: 'kure' (the floating orb, 19.12.2026
   /// default: the full screen is no longer needed to talk or approve),
@@ -63,6 +94,10 @@ class VoiceSettings {
   /// wake word off; its menu opens it again.
   final bool tray;
 
+  /// The full screen makes itself the small orb when Yankı is to work on
+  /// the desktop.
+  final bool shrink;
+
   /// "Kapan", "görüşürüz"…: the window goes with the conversation (to the
   /// tray, or listening for the wake word).
   final bool voiceClose;
@@ -82,8 +117,9 @@ class VoiceSettings {
   /// as the AI settings say); off, Codex does everything itself.
   final bool handOn;
 
-  /// Codex's voice, model and reasoning; Codex's own when empty.
-  final String codexVoice, codexModel, codexEffort;
+  /// Codex's model and reasoning; Codex's own when empty. (Its voice is the
+  /// ChatGPT account's: [CodexConversation.chooseVoice].)
+  final String codexModel, codexEffort;
 
   final bool on;
 
@@ -98,7 +134,6 @@ class VoiceSettings {
           on: json['acik'] == true,
           headphones: json['kulaklik'] == true,
           voice: '${json['ses'] ?? ''}',
-          codexVoice: '${json['codex_ses'] ?? ''}',
           codexModel: '${json['codex_model'] ?? ''}',
           codexEffort: '${json['codex_dusunme'] ?? 'low'}',
           handOn: json['agir_isler_programa'] != false,
@@ -106,6 +141,7 @@ class VoiceSettings {
           skin: '${json['gorunum'] ?? 'yanki'}',
           city: '${json['sehir'] ?? ''}',
           tray: json['tepside'] != false,
+          shrink: json['kucul'] != false,
           voiceClose: json['sesle_kapat'] != false,
           language: '${json['dil'] ?? 'sistem'}',
           claudeModel: '${json['claude_model'] ?? ''}',
@@ -115,6 +151,18 @@ class VoiceSettings {
               : 'kure',
           onlyMe: json['yalniz_ben'] == true,
           heardLog: json['duyulanlari_yaz'] == true,
+          name: YankiName.clean('${json['ad'] ?? ''}'),
+          strictness: '${json['ses_denetimi'] ?? 'denge'}',
+          provider: providers.contains(json['saglayici'])
+              ? '${json['saglayici']}'
+              : 'oto',
+          fast: json['codex_hizli'] != false,
+          askAll: json['her_onay'] == true,
+          geminiModel: LiveSession.models.containsKey(json['gemini_model'])
+              ? '${json['gemini_model']}'
+              : LiveSession.standard,
+          geminiThinking: '${json['gemini_dusunme'] ?? 'low'}',
+          geminiEar: json['gemini_kulak'] == 'yuksek' ? 'yuksek' : 'dusuk',
         )
       : const VoiceSettings();
 
@@ -122,7 +170,6 @@ class VoiceSettings {
     'acik': on,
     'kulaklik': headphones,
     'ses': voice,
-    'codex_ses': codexVoice,
     'codex_model': codexModel,
     'codex_dusunme': codexEffort,
     'agir_isler_programa': handOn,
@@ -130,6 +177,7 @@ class VoiceSettings {
     'gorunum': skin,
     'sehir': city,
     'tepside': tray,
+    'kucul': shrink,
     'sesle_kapat': voiceClose,
     'dil': language,
     'claude_model': claudeModel,
@@ -137,13 +185,20 @@ class VoiceSettings {
     'acilis': opening,
     'yalniz_ben': onlyMe,
     'duyulanlari_yaz': heardLog,
+    'ad': name,
+    'ses_denetimi': strictness,
+    'saglayici': provider,
+    'codex_hizli': fast,
+    'her_onay': askAll,
+    'gemini_model': geminiModel,
+    'gemini_dusunme': geminiThinking,
+    'gemini_kulak': geminiEar,
   };
 
   VoiceSettings copyWith({
     bool? on,
     bool? headphones,
     String? voice,
-    String? codexVoice,
     String? codexModel,
     String? codexEffort,
     bool? handOn,
@@ -151,6 +206,7 @@ class VoiceSettings {
     String? skin,
     String? city,
     bool? tray,
+    bool? shrink,
     bool? voiceClose,
     String? language,
     String? claudeModel,
@@ -158,11 +214,18 @@ class VoiceSettings {
     String? opening,
     bool? onlyMe,
     bool? heardLog,
+    String? name,
+    String? strictness,
+    String? provider,
+    bool? fast,
+    bool? askAll,
+    String? geminiModel,
+    String? geminiThinking,
+    String? geminiEar,
   }) => VoiceSettings(
     on: on ?? this.on,
     headphones: headphones ?? this.headphones,
     voice: voice ?? this.voice,
-    codexVoice: codexVoice ?? this.codexVoice,
     codexModel: codexModel ?? this.codexModel,
     codexEffort: codexEffort ?? this.codexEffort,
     handOn: handOn ?? this.handOn,
@@ -170,6 +233,7 @@ class VoiceSettings {
     skin: skin ?? this.skin,
     city: city ?? this.city,
     tray: tray ?? this.tray,
+    shrink: shrink ?? this.shrink,
     voiceClose: voiceClose ?? this.voiceClose,
     language: language ?? this.language,
     claudeModel: claudeModel ?? this.claudeModel,
@@ -177,6 +241,14 @@ class VoiceSettings {
     opening: opening ?? this.opening,
     onlyMe: onlyMe ?? this.onlyMe,
     heardLog: heardLog ?? this.heardLog,
+    name: name ?? this.name,
+    strictness: strictness ?? this.strictness,
+    provider: provider ?? this.provider,
+    fast: fast ?? this.fast,
+    askAll: askAll ?? this.askAll,
+    geminiModel: geminiModel ?? this.geminiModel,
+    geminiThinking: geminiThinking ?? this.geminiThinking,
+    geminiEar: geminiEar ?? this.geminiEar,
   );
 
   static Future<File> Function() file = () async =>

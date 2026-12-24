@@ -12,7 +12,9 @@ import 'ajan_voice.dart';
 import 'codex_conversation.dart';
 import 'live_conversation.dart';
 import 'live_tools.dart';
+import 'voice_print.dart';
 import 'voice_settings.dart';
+import 'yanki_name.dart';
 
 /// One line of the briefing.
 class BriefItem {
@@ -282,8 +284,18 @@ class FolioAjan extends ChangeNotifier {
   /// cost beyond the subscription; Gemini only where it is not.
   bool codexReady = false;
 
-  /// Codex where it is signed in; otherwise Gemini Live, with its key.
-  AjanVoice get voice => codexReady ? codex : gemini;
+  /// The one the person chose; left to Yankı ('oto'), Codex where it is
+  /// signed in, otherwise Gemini Live with its key. A conversation going on
+  /// keeps its voice whatever is chosen meanwhile.
+  AjanVoice get voice {
+    if (codex.active) return codex;
+    if (gemini.active) return gemini;
+    return switch (settings.provider) {
+      'codex' => codex,
+      'gemini' => gemini,
+      _ => codexReady ? codex : gemini,
+    };
+  }
 
   AjanBrief? brief;
   bool briefLoading = false;
@@ -416,12 +428,18 @@ class FolioAjan extends ChangeNotifier {
       saveSettings(settings.copyWith(skin: skin));
 
   void _apply(VoiceSettings s) {
+    YankiName.current = s.name.isEmpty ? YankiName.own : s.name;
+    VoicePrint.instance.strictness = SpeakerStrictness.of(s.strictness);
+    McpClient.everyChange = s.askAll;
     gemini
       ..headphones = s.headphones
-      ..voice = s.voice;
+      ..voice = s.voice
+      ..model = s.geminiModel
+      ..thinking = s.geminiThinking
+      ..eager = s.geminiEar == 'yuksek';
     codex
       ..headphones = s.headphones
-      ..voice = s.codexVoice
+      ..fast = s.fast
       ..model = s.codexModel
       ..effort = s.codexEffort
       ..handOn = s.handOn && claude != null;

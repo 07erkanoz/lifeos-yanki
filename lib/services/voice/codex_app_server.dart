@@ -71,11 +71,15 @@ class CodexAppServer {
   }
 
   /// [log]: where Codex's own log goes (no conversation text in it).
-  static Future<CodexAppServer> start({String? cwd, String? log}) async {
+  static Future<CodexAppServer> start({
+    String? cwd,
+    String? log,
+    String? program,
+  }) async {
     // Found as Folio's questions find it: on Windows `codex.exe` itself,
     // not npm's `codex.cmd` (cmd.exe in between, and stopped apart).
     final process = await Process.start(
-      AiAssistant.find('codex') ?? 'codex',
+      program ?? AiAssistant.find('codex') ?? 'codex',
       [...leanConfig(), 'app-server'],
       workingDirectory: cwd,
       environment: {
@@ -183,6 +187,8 @@ class CodexAppServer {
       }
       return;
     }
+    // Codex may still be speaking while it is closed.
+    if (_notifications.isClosed) return;
     _notifications.add({'method': method, 'params': params});
   }
 

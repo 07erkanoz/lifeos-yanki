@@ -4,8 +4,12 @@ import 'dart:io';
 
 import '../../services/voice/voice_print.dart';
 import '../../services/voice/voice_settings.dart';
+import 'settings_parts.dart';
 import 'voice_print_dialog.dart';
 import '../../services/voice/codex_conversation.dart';
+import '../../services/voice/live_session.dart';
+import '../../services/voice/wake_word.dart';
+import '../../services/voice/yanki_name.dart';
 import '../../services/desktop/autostart.dart';
 
 import 'package:flutter/material.dart';
@@ -17,18 +21,57 @@ import '../../services/mcp/mcp_client.dart';
 import '../../services/mcp/mcp_servers.dart';
 import '../../services/voice/folio_ajan.dart';
 import '../desktop/ajan_skins.dart';
+import '../desktop/yanki_glass.dart';
 
-const _ground = Color(0xFF060B18);
-const _panel = Color(0xFF0C1528);
-const _line = Color(0x1F7FB8FF);
-const _accent = Color(0xFF38BDF8);
-const _muted = Color(0xFF8BA3C7);
-const _text = Color(0xFFE6F0FF);
+/// The settings' sections, as the list at their side names them.
+enum SettingsPart {
+  genel(Icons.tune_rounded),
+  ses(Icons.graphic_eq_rounded),
+  zeka(Icons.auto_awesome_outlined),
+  bilgisayar(Icons.desktop_windows_outlined),
+  gorunum(Icons.blur_on_rounded),
+  sunucular(Icons.extension_outlined);
+
+  const SettingsPart(this.icon);
+  final IconData icon;
+
+  String get label => switch (this) {
+    genel => l('Genel'),
+    ses => l('Ses'),
+    zeka => l('Yapay zekâ'),
+    bilgisayar => l('Bilgisayar'),
+    gorunum => l('Görünüm'),
+    sunucular => l('MCP sunucuları'),
+  };
+
+  String get about => switch (this) {
+    genel => l('Adı, dili ve bulunduğunuz şehir.'),
+    ses => l('Nasıl çağrıldığı ve kimin sesini dinlediği.'),
+    zeka => l('Kimin konuştuğu, kimin düşündüğü.'),
+    bilgisayar => l('Bilgisayarınızda ne yapabildiği ve neyi önce sorduğu.'),
+    gorunum => l('Nasıl göründüğü ve ne zaman açıldığı.'),
+    sunucular => l('Kullanabildiği başka programlar.'),
+  };
+}
 
 /// Yankı's settings: the voice, the wake word, the look, the keys, and the
 /// MCP servers its voice and Claude have.
 class YankiSettingsPage extends StatefulWidget {
-  const YankiSettingsPage({super.key, required this.ajan, this.onClose});
+  const YankiSettingsPage({
+    super.key,
+    required this.ajan,
+    this.onClose,
+    this.part = SettingsPart.genel,
+  });
+
+  /// The section shown first.
+  final SettingsPart part;
+
+  /// What the computer would answer (the keyring, autostart, `lifeos`, the
+  /// programs), so that a test asks none of them.
+  @visibleForTesting
+  static ({bool key, bool autostart, bool? screen, List<AiStatus> programs})?
+  aroundForTest;
   final FolioAjan ajan;
 
   /// In a window of its own (not pushed over the full screen): its close
@@ -54,7 +97,23 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
   String? _screenError;
   CodexCatalog? _catalog;
   String? _catalogError;
-  String? _sampling;
+  bool _sampling = false;
+  late SettingsPart _part = widget.part;
+
+  /// The looks' pictures, still.
+  final _still = ValueNotifier<double>(2.4);
+  late final _pose = () {
+    final m = AjanMotion();
+    for (var i = 0; i < 90; i++) {
+      m.step(2.4 + i / 60, 1, AjanMood.speaking, .45);
+    }
+    return m;
+  }();
+  final _name = TextEditingController();
+
+  /// What came of the name last kept, and of the Gemini key.
+  String? _nameSaid, _geminiSaid;
+  bool _checkingKey = false;
 
   @override
   void initState() {
@@ -65,7 +124,16 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     VoicePrint.instance.addListener(_changed);
     unawaited(VoicePrint.instance.load());
     _city.text = ajan.settings.city;
+    _name.text = YankiName.current;
     unawaited(McpServers.instance.load(again: true));
+    unawaited(_loadCatalog());
+    if (YankiSettingsPage.aroundForTest case final around?) {
+      _geminiKept = around.key;
+      _autostart = around.autostart;
+      _screen = around.screen;
+      _programs = around.programs;
+      return;
+    }
     unawaited(() async {
       final k = await GroqChat.key(ApiService.gemini);
       if (mounted) setState(() => _geminiKept = k != null);
@@ -74,7 +142,6 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
       final on = await Autostart.isOn();
       if (mounted) setState(() => _autostart = on);
     }());
-    unawaited(_loadCatalog());
     unawaited(_readScreen());
     unawaited(() async {
       final s = await AiAssistant.statuses();
@@ -90,6 +157,9 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     VoicePrint.instance.removeListener(_changed);
     // A city typed and left without Enter is kept, not lost.
     _saveCity();
+    unawaited(_saveName());
+    _name.dispose();
+    _still.dispose();
     _city.dispose();
     _gemini.dispose();
     super.dispose();
@@ -106,20 +176,76 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     }
   }
 
+  /// The name typed, kept; and whether it can be heard.
+  Future<void> _saveName() async {
+    final typed = YankiName.clean(_name.text);
+    final name = typed == YankiName.own ? '' : typed;
+    if (name == ajan.settings.name) return;
+    await ajan.saveSettings(ajan.settings.copyWith(name: name));
+    if (!mounted) return;
+    _name.text = YankiName.current;
+    final missing = await WakeWord.instance.unknownWords(YankiName.current);
+    if (!mounted) return;
+    setState(
+      () => _nameSaid = missing == null
+          ? null
+          : missing.isEmpty
+          ? l('Artık “Merhaba {0}” diyerek çağırabilirsiniz.', [
+              YankiName.current,
+            ])
+          : l(
+              '“{0}” sözcüğünü bu bilgisayardaki ses tanıma bilmiyor: bu adla '
+              'kendini tanıtır ama seslenince açılmaz. Yaygın bir Türkçe ad '
+              'ya da sözcük deneyin.',
+              [missing.join(' ')],
+            ),
+    );
+  }
+
   Future<void> _saveGemini() async {
     final v = _gemini.text.trim();
-    if (v.isEmpty) return;
-    final ok = await GroqChat.setKey(ApiService.gemini, v);
-    _gemini.clear();
+    if (v.isEmpty || _checkingKey) return;
+    setState(() {
+      _checkingKey = true;
+      _geminiSaid = null;
+    });
+    // Asked of Google first: a key that does not work is said so here, not
+    // in the middle of the first conversation.
+    final check = await GroqChat.check(v);
+    final ok =
+        check != KeyCheck.refused &&
+        await GroqChat.setKey(ApiService.gemini, v);
+    if (ok) _gemini.clear();
     if (!mounted) return;
-    setState(() => _geminiKept = ok);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          ok ? l('Gemini anahtarı kaydedildi.') : l('Anahtar kaydedilemedi.'),
+    setState(() {
+      _checkingKey = false;
+      if (ok) _geminiKept = true;
+      _geminiSaid = switch (check) {
+        KeyCheck.refused => l(
+          'Google bu anahtarı kabul etmedi; kaydedilmedi. Anahtarı Google AI '
+          'Studio’dan yeniden kopyalayın.',
         ),
-      ),
-    );
+        _ when !ok => l(
+          'Anahtar masaüstünün anahtarlığına yazılamadı. Anahtarlık (KWallet) '
+          'kapalı olabilir; açıp yeniden deneyin.',
+        ),
+        KeyCheck.works => l('Anahtar çalışıyor ve kaydedildi.'),
+        KeyCheck.unreachable => l(
+          'Kaydedildi, ama Google’a ulaşılamadığı için denenemedi.',
+        ),
+      };
+    });
+  }
+
+  Future<void> _forgetGemini() async {
+    await GroqChat.setKey(ApiService.gemini, '');
+    final left = await GroqChat.key(ApiService.gemini) != null;
+    if (mounted) {
+      setState(() {
+        _geminiKept = left;
+        _geminiSaid = null;
+      });
+    }
   }
 
   /// The switch asks LifeOS itself: GUI and CLI go through one layer.
@@ -162,8 +288,8 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
   }
 
   static String _openingName(String o) => switch (o) {
-    'kure' => l('Küre (her zaman üstte)'),
-    'sessiz' => l('Penceresiz (tepsi ve bildirim)'),
+    'kure' => l('Küre'),
+    'sessiz' => l('Penceresiz'),
     _ => l('Tam ekran'),
   };
 
@@ -181,16 +307,36 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     }
   }
 
-  Future<void> _sample(String voice) async {
-    if (_sampling != null || ajan.voice.active) return;
-    setState(() => _sampling = voice);
+  Future<void> _sample() async {
+    if (_sampling || ajan.voice.active) return;
+    setState(() => _sampling = true);
     try {
-      await ajan.codex.sample(voice);
+      await ajan.codex.sample();
     } catch (_) {
     } finally {
-      if (mounted) setState(() => _sampling = null);
+      if (mounted) setState(() => _sampling = false);
     }
   }
+
+  Future<void> _chooseVoice(String id) async {
+    final before = _catalog;
+    if (before == null) return;
+    setState(
+      () => _catalog = CodexCatalog(before.models, before.voices, voice: id),
+    );
+    try {
+      await ajan.codex.chooseVoice(id);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _catalog = before;
+          _voiceError = l('Ses değiştirilemedi: {0}', [e]);
+        });
+      }
+    }
+  }
+
+  String? _voiceError;
 
   static String _effortName(String e) => switch (e) {
     'minimal' => l('En az'),
@@ -202,30 +348,235 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     final other => other,
   };
 
-  static String _title(String id) =>
-      id.isEmpty ? id : '${id[0].toUpperCase()}${id.substring(1)}';
+  void _save(VoiceSettings s) => unawaited(ajan.saveSettings(s));
 
-  /// A dropdown of [options] (value → what it shows); a [value] not among
-  /// them is shown too, as it is.
-  Widget _choice(
-    String value,
-    Map<String, String> options,
-    ValueChanged<String> onChanged,
-  ) {
-    final all = {...options, if (!options.containsKey(value)) value: value};
-    return DropdownButton<String>(
-      value: value,
-      dropdownColor: _panel,
-      underline: const SizedBox.shrink(),
-      items: [
-        for (final MapEntry(:key, :value) in all.entries)
-          DropdownMenuItem(value: key, child: Text(value)),
+  // ── The sections ──────────────────────────────────────────────────────
+
+  List<Widget> _genel(VoiceSettings s) => [
+    SetCard(
+      children: [
+        SetRow(
+          l('Adı'),
+          _nameSaid ??
+              l(
+                'Yardımcınıza kendi seçtiğiniz adı verin; “Merhaba” ile bu '
+                'adı söyleyince açılır.',
+              ),
+          SetField(
+            controller: _name,
+            most: 24,
+            width: 200,
+            onDone: () => unawaited(_saveName()),
+          ),
+        ),
+        SetRow(
+          l('Dil'),
+          l('Ekranların ve konuşmanın dili.'),
+          SetSegments(
+            const {'tr', 'en'}.contains(s.language) ? s.language : 'sistem',
+            {'sistem': l('Sistem dili'), 'tr': 'Türkçe', 'en': 'English'},
+            (v) => _save(s.copyWith(language: v)),
+          ),
+        ),
+        SetRow(
+          l('Şehir'),
+          l('Hava durumu için (ör. Kadıköy/İstanbul).'),
+          SetField(controller: _city, width: 200, onDone: _saveCity),
+        ),
       ],
-      onChanged: (v) => v == null ? null : onChanged(v),
+    ),
+  ];
+
+  List<Widget> _ses(VoiceSettings s) {
+    final print = VoicePrint.instance;
+    return [
+      SetCard(
+        children: [
+          SetSwitch(
+            l('Sesli ajan'),
+            l('Kapalıyken konuşmaz ve dinlemez.'),
+            s.on,
+            (v) => _save(s.copyWith(on: v)),
+          ),
+          SetSwitch(
+            l('Sesle aç'),
+            s.wake && _autostart == false
+                ? l(
+                    'Oturum açılınca başlaması kapalı: oturumu yeniden açınca '
+                    'siz açana kadar dinlemez. Görünüm bölümünden açabilirsiniz.',
+                  )
+                : l(
+                    '“Merhaba {0}”, “Hey {0}” ya da “{0} açıl” deyin. Bu '
+                    'bilgisayarda tanınır, hiçbir şey dışarı gitmez.',
+                    [YankiName.current],
+                  ),
+            s.wake,
+            (v) => _save(s.copyWith(wake: v)),
+            tone: s.wake && _autostart == false ? SetColors.warn : null,
+          ),
+          SetSwitch(
+            l('Sesle kapat'),
+            l('“Kapan”, “görüşürüz” ya da “teşekkürler” deyince kapanır.'),
+            s.voiceClose,
+            (v) => _save(s.copyWith(voiceClose: v)),
+          ),
+        ],
+      ),
+      SetCard(
+        title: l('Sizi tanıması'),
+        note: s.onlyMe
+            ? l(
+                'Bir kilit değildir: ses kaydınız ya da çok benzer bir ses '
+                'geçebilir.',
+              )
+            : null,
+        children: [
+          SetSwitch(
+            l('Yalnız benim sesim'),
+            l(
+              'Başkasının sözüne, televizyona ve hoparlördeki görüşmeye cevap '
+              'vermez; onların “evet”i onay sayılmaz.',
+            ),
+            s.onlyMe,
+            (v) => unawaited(_onlyMe(v)),
+          ),
+          SetRow(
+            l('Ses izi'),
+            print.old
+                ? l(
+                    'Eski sürümle tanıtıldı; çalışır, ama yeniden '
+                    'tanıtırsanız sizi daha iyi tanır.',
+                  )
+                : print.taught
+                ? l('Tanıtıldı. Sesiniz değiştiyse yeniden tanıtın.')
+                : s.onlyMe
+                ? l(
+                    'Ses izi yüklenemedi. Sesinizi yeniden tanıtın ya da '
+                    '“Yalnız benim sesim”i kapatın.',
+                  )
+                : l('Henüz tanıtılmadı. Yedi kısa cümle okursunuz.'),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (print.taught)
+                  TextButton(
+                    onPressed: () async {
+                      await ajan.saveSettings(
+                        ajan.settings.copyWith(onlyMe: false),
+                      );
+                      await print.forget();
+                    },
+                    child: Text(l('Unut')),
+                  ),
+                const SizedBox(width: 4),
+                FilledButton.tonal(
+                  onPressed: ajan.voice.active
+                      ? null
+                      : () => unawaited(VoicePrintDialog.show(context)),
+                  child: Text(
+                    print.taught ? l('Yeniden tanıt') : l('Sesimi tanıt'),
+                  ),
+                ),
+              ],
+            ),
+            tone: print.old || (s.onlyMe && !print.taught)
+                ? SetColors.warn
+                : null,
+          ),
+          if (s.onlyMe)
+            SetRow(
+              l('Ses denetimi'),
+              l(
+                'Sizi sık sık tanımıyorsa “Esnek”, başkalarına da cevap '
+                'veriyorsa “Sıkı” seçin.',
+              ),
+              SetSegments(s.strictness, {
+                'esnek': l('Esnek'),
+                'denge': l('Dengeli'),
+                'siki': l('Sıkı'),
+              }, (v) => _save(s.copyWith(strictness: v))),
+            ),
+        ],
+      ),
+      SetCard(
+        title: l('Mikrofon'),
+        children: [
+          SetSwitch(
+            l('Kulaklık kullanıyorum'),
+            l('O konuşurken sözünü kesebilirsiniz.'),
+            s.headphones,
+            (v) => _save(s.copyWith(headphones: v)),
+          ),
+          SetSwitch(
+            l('Duyulanları günlüğe yaz'),
+            l(
+              'Seslenince açılmıyorsa nedenini anlamak için duyduğu '
+              'sözcükleri bu bilgisayara yazar. Kapalıyken hiçbir şey '
+              'yazılmaz.',
+            ),
+            s.heardLog,
+            (v) => _save(s.copyWith(heardLog: v)),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  AiStatus? _program(AiProvider p) =>
+      _programs?.where((x) => x.provider == p).firstOrNull;
+
+  Widget? _state(AiProvider p) {
+    if (_programs == null) return const SetWait();
+    final at = _program(p);
+    if (at == null) return null;
+    return SetBadge(
+      at.usable
+          ? l('Hazır')
+          : at.path == null
+          ? l('Kurulu değil')
+          : l('Oturum açık değil'),
+      good: at.usable,
     );
   }
 
-  List<Widget> _models(VoiceSettings s) {
+  List<Widget> _zeka(VoiceSettings s) => [
+    SetCard(
+      title: l('Konuşan yapay zekâ'),
+      note: l('Değişiklik sonraki konuşmada geçerli olur.'),
+      children: [
+        SetChoice(
+          title: l('Otomatik'),
+          detail: l('Codex’te oturum açıksa Codex, değilse Gemini.'),
+          chosen: s.provider == 'oto',
+          onTap: () => _save(s.copyWith(provider: 'oto')),
+        ),
+        SetChoice(
+          title: 'Codex',
+          detail: l('ChatGPT aboneliğinizle konuşur; ayrı ücret yazmaz.'),
+          chosen: s.provider == 'codex',
+          onTap: () => _save(s.copyWith(provider: 'codex')),
+          badge: _state(AiProvider.codex),
+        ),
+        SetChoice(
+          title: 'Gemini Live',
+          detail: l(
+            'Kendi Google anahtarınızla konuşur; kullandıkça ödersiniz.',
+          ),
+          chosen: s.provider == 'gemini',
+          onTap: () => _save(s.copyWith(provider: 'gemini')),
+          badge: SetBadge(
+            _geminiKept ? l('Hazır') : l('Anahtar yok'),
+            good: _geminiKept,
+          ),
+        ),
+      ],
+    ),
+    if (s.provider != 'gemini') _codex(s),
+    if (s.provider != 'codex') _geminiCard(s),
+    _claude(s),
+  ];
+
+  Widget _codex(VoiceSettings s) {
     final c = _catalog;
     final model =
         c?.models.where((m) => m.id == s.codexModel).firstOrNull ??
@@ -233,115 +584,483 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     final efforts = (model?.efforts.isNotEmpty ?? false)
         ? model!.efforts
         : const ['low', 'medium', 'high', 'xhigh'];
+    Widget missing(String why) =>
+        Text(why, style: const TextStyle(fontSize: 13, color: SetColors.muted));
     Widget waiting() => c == null && _catalogError == null
-        ? const SizedBox(
-            width: 18,
-            height: 18,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          )
-        : Text(l('Codex yok'), style: const TextStyle(color: _muted));
-    return [
-      _row(
-        l('Codex modeli'),
-        _catalogError ??
-            l('Sesin arkasında düşünen model. Boşsa Codex’in varsayılanı.'),
-        c == null
-            ? waiting()
-            : _choice(s.codexModel, {
-                '': l('Varsayılan'),
-                for (final m in c.models)
-                  m.id: m.isDefault ? l('{0} (varsayılan)', [m.name]) : m.name,
-              }, (v) => ajan.saveSettings(s.copyWith(codexModel: v))),
-      ),
-      _row(
-        l('Codex düşünmesi'),
-        l(
-          'Arttıkça cevap gecikir ve kota daha çok harcanır; sesli sohbet '
-          'için düşük önerilir.',
+        ? const SetWait()
+        : missing(l('Codex yok'));
+    final program = _program(AiProvider.codex);
+    return SetCard(
+      title: 'Codex',
+      note: program == null || program.usable
+          ? null
+          : l(
+              'Kurmak için: npm i -g @openai/codex, sonra codex login ile '
+              'ChatGPT hesabınızı açın.',
+            ),
+      children: [
+        SetRow(
+          l('Model'),
+          _catalogError ?? l('Sesin arkasında düşünen model.'),
+          c == null
+              ? waiting()
+              : SetMenu(s.codexModel, {
+                  '': l('Varsayılan'),
+                  for (final m in c.models)
+                    m.id: m.isDefault
+                        ? l('{0} (varsayılan)', [m.name])
+                        : m.name,
+                }, (v) => _save(s.copyWith(codexModel: v))),
+          tone: _catalogError == null ? null : SetColors.bad,
         ),
-        _choice(s.codexEffort, {
-          for (final e in efforts) e: _effortName(e),
-        }, (v) => ajan.saveSettings(s.copyWith(codexEffort: v))),
-      ),
-      _row(
-        l('Codex sesi'),
-        l('Yankı’nın konuşan sesi. ▶ ile bir cümle dinleyin.'),
-        c == null
-            ? waiting()
-            : Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _choice(s.codexVoice, {
-                    '': l('Varsayılan'),
-                    for (final v in c.voices) v: _title(v),
-                  }, (v) => ajan.saveSettings(s.copyWith(codexVoice: v))),
-                  const SizedBox(width: 8),
-                  IconButton(
-                    tooltip: l('Dinle'),
-                    onPressed: _sampling != null || ajan.voice.active
-                        ? null
-                        : () => unawaited(_sample(s.codexVoice)),
-                    icon: _sampling != null
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.play_arrow_rounded),
-                  ),
-                ],
+        SetRow(
+          l('Düşünmesi'),
+          s.codexEffort == 'low' || s.codexEffort == 'minimal'
+              ? l('En hızlısı bu; konuşma ve ekran işleri için önerilir.')
+              : l(
+                  'Bu ayar her adımı geciktirir. Ekran işleri hızlansın '
+                  'isterseniz “Düşük” seçin.',
+                ),
+          SetMenu(s.codexEffort, {
+            for (final e in efforts) e: _effortName(e),
+          }, (v) => _save(s.copyWith(codexEffort: v))),
+          tone: const {'low', 'minimal'}.contains(s.codexEffort)
+              ? null
+              : SetColors.warn,
+        ),
+        SetSwitch(
+          l('Hızlı yanıt'),
+          l('Öncelikli sırayı kullanır; ChatGPT kotanız daha çabuk harcanır.'),
+          s.fast,
+          (v) => _save(s.copyWith(fast: v)),
+        ),
+        SetRow(
+          l('Sesi'),
+          _voiceError ??
+              l(
+                'ChatGPT hesabınızın sesidir: burada değişince ChatGPT '
+                'uygulamalarında da değişir.',
               ),
-      ),
-      _switch(
-        l('Ağır işleri Claude yapsın'),
-        l(
-          'Taslak, uzun inceleme ve araştırma Claude Code’a gider; kapalıyken '
-          'Codex hepsini kendisi yapar.',
+          c == null
+              ? waiting()
+              : c.voices.isEmpty
+              ? missing(l('Okunamadı'))
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SetMenu(c.voice, {
+                      for (final v in c.voices) v.id: v.name,
+                    }, (v) => unawaited(_chooseVoice(v))),
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: l('Dinle'),
+                      onPressed: _sampling || ajan.voice.active
+                          ? null
+                          : () => unawaited(_sample()),
+                      icon: _sampling
+                          ? const SetWait()
+                          : const Icon(Icons.play_arrow_rounded),
+                    ),
+                  ],
+                ),
+          tone: _voiceError == null ? null : SetColors.bad,
         ),
-        s.handOn,
-        (v) => ajan.saveSettings(s.copyWith(handOn: v)),
-      ),
-      _row(
-        l('Claude modeli'),
-        l('Ağır işleri yapan model. Varsayılan: Claude Code’un kendi seçimi.'),
-        _choice(s.claudeModel, {
-          '': l('Varsayılan'),
-          'fable': 'Fable',
-          'opus': 'Opus',
-          'sonnet': 'Sonnet',
-          'haiku': 'Haiku',
-        }, (v) => ajan.saveSettings(s.copyWith(claudeModel: v))),
-      ),
-      _row(
-        l('Claude eforu'),
-        l(
-          'Claude’un ne kadar düşüneceği; yüksek efor daha yavaş ve pahalıdır.',
-        ),
-        _choice(s.claudeEffort, {
-          for (final e in const ['low', 'medium', 'high', 'xhigh', 'max'])
-            e: _effortName(e),
-        }, (v) => ajan.saveSettings(s.copyWith(claudeEffort: v))),
-      ),
-      _row(
-        l('Gemini sesi'),
-        l('Codex yokken konuşan yedek ses.'),
-        _choice(s.voice, {
-          '': l('Varsayılan'),
-          for (final v in const [
-            'Puck',
-            'Charon',
-            'Kore',
-            'Fenrir',
-            'Aoede',
-            'Leda',
-            'Orus',
-            'Zephyr',
-          ])
-            v: v,
-        }, (v) => ajan.saveSettings(s.copyWith(voice: v))),
-      ),
-    ];
+      ],
+    );
   }
+
+  Widget _geminiCard(VoiceSettings s) => SetCard(
+    title: 'Gemini Live',
+    children: [
+      SetRow(
+        l('Gemini anahtarı'),
+        _geminiSaid ??
+            (_geminiKept
+                ? l('Kayıtlı. Anahtar masaüstünün anahtarlığında durur.')
+                : l(
+                    'Google AI Studio’dan alınır, masaüstünün anahtarlığında '
+                    'saklanır. Kullanım ücreti Google hesabınıza yazılır.',
+                  )),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: SetField(
+                controller: _gemini,
+                secret: true,
+                width: 320,
+                saveOutside: false,
+                hint: _geminiKept ? l('•••••••• (kayıtlı)') : 'AIza…',
+                onDone: () => unawaited(_saveGemini()),
+              ),
+            ),
+            const SizedBox(width: 10),
+            FilledButton.tonal(
+              onPressed: _checkingKey ? null : () => unawaited(_saveGemini()),
+              child: Text(_checkingKey ? l('Deneniyor…') : l('Kaydet')),
+            ),
+            if (_geminiKept)
+              TextButton(
+                onPressed: () => unawaited(_forgetGemini()),
+                child: Text(l('Unut')),
+              ),
+          ],
+        ),
+        wide: true,
+      ),
+      SetRow(
+        l('Model'),
+        l(
+          'Standart model daha çabuk cevap verir; Extended Thinking zor '
+          'işlerde daha iyi düşünür.',
+        ),
+        SetMenu(
+          s.geminiModel,
+          LiveSession.models,
+          (v) => _save(s.copyWith(geminiModel: v)),
+        ),
+      ),
+      if (s.geminiModel == LiveSession.thinker)
+        SetRow(
+          l('Düşünmesi'),
+          l('Arttıkça cevap gecikir ve ücret artar.'),
+          SetSegments(s.geminiThinking, {
+            for (final e in const ['low', 'medium', 'high']) e: _effortName(e),
+          }, (v) => _save(s.copyWith(geminiThinking: v))),
+        ),
+      SetRow(
+        l('Sesi'),
+        l('Gemini konuşurken duyulan ses.'),
+        SetMenu(s.voice, {
+          '': l('Varsayılan'),
+          for (final v in LiveSession.voices) v: v,
+        }, (v) => _save(s.copyWith(voice: v))),
+      ),
+      SetRow(
+        l('Mikrofon duyarlılığı'),
+        l(
+          'Sizi duymuyorsa “Yüksek” seçin; televizyon ya da gürültü araya '
+          'giriyorsa “Düşük”.',
+        ),
+        SetSegments(s.geminiEar, {
+          'dusuk': l('Düşük'),
+          'yuksek': l('Yüksek'),
+        }, (v) => _save(s.copyWith(geminiEar: v))),
+      ),
+    ],
+  );
+
+  Widget _claude(VoiceSettings s) {
+    final program = _program(AiProvider.claude);
+    return SetCard(
+      title: 'Claude',
+      action: _state(AiProvider.claude),
+      note: program == null || program.usable
+          ? null
+          : l(
+              'Kurmak için: npm i -g @anthropic-ai/claude-code, sonra claude '
+              'ile giriş yapın.',
+            ),
+      children: [
+        SetSwitch(
+          l('Ağır işleri Claude yapsın'),
+          l(
+            'Taslak, uzun inceleme ve araştırma Claude’a gider. Ekran işleri '
+            'hiçbir zaman gitmez.',
+          ),
+          s.handOn,
+          (v) => _save(s.copyWith(handOn: v)),
+        ),
+        if (s.handOn) ...[
+          SetRow(
+            l('Model'),
+            l('Varsayılan: Claude Code’un kendi seçimi.'),
+            SetMenu(s.claudeModel, {
+              '': l('Varsayılan'),
+              'fable': 'Fable',
+              'opus': 'Opus',
+              'sonnet': 'Sonnet',
+              'haiku': 'Haiku',
+            }, (v) => _save(s.copyWith(claudeModel: v))),
+          ),
+          SetRow(
+            l('Eforu'),
+            l('Yüksek efor daha yavaş ve pahalıdır.'),
+            SetMenu(s.claudeEffort, {
+              for (final e in const ['low', 'medium', 'high', 'xhigh', 'max'])
+                e: _effortName(e),
+            }, (v) => _save(s.copyWith(claudeEffort: v))),
+          ),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _bilgisayar(VoiceSettings s) => [
+    SetCard(
+      children: [
+        if (_screen != null)
+          SetSwitch(
+            l('Bilgisayarı yönetsin'),
+            _screenError ??
+                l(
+                  'Ekranı görür, tıklar, yazar ve uygulama açar. Masaüstü ilk '
+                  'kullanımda ekranı paylaşma izni sorar.',
+                ),
+            _screen!,
+            (v) => unawaited(_setScreen(v)),
+            tone: _screenError == null ? null : SetColors.bad,
+          ),
+        SetSwitch(
+          l('İşe başlayınca küçülsün'),
+          l(
+            'Bilgisayarı kullanacağı zaman tam ekrandan küreye geçer; '
+            'yaptığını görürsünüz.',
+          ),
+          s.shrink,
+          (v) => _save(s.copyWith(shrink: v)),
+        ),
+      ],
+    ),
+    SetCard(
+      title: l('Onay'),
+      children: [
+        SetSwitch(
+          l('Her değişiklikte sor'),
+          l('Kapalıyken yalnız önemli işlerde sorar.'),
+          s.askAll,
+          (v) => _save(s.copyWith(askAll: v)),
+        ),
+        if (!s.askAll)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 16, 16),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: _list(
+                    l('Sormadan yapar'),
+                    Icons.check_rounded,
+                    SetColors.good,
+                    [
+                      l('Site, uygulama ve müzik açma'),
+                      l('Ekranda tıklama ve yazma'),
+                      l('Ses ve parlaklık'),
+                      l('Ajandaya kayıt'),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 24),
+                Expanded(
+                  child: _list(
+                    l('Önce sorar'),
+                    Icons.front_hand_outlined,
+                    SetColors.warn,
+                    [
+                      l('Silme, kurma ve güncelleme'),
+                      l('Sistem ve sunucu ayarları'),
+                      l('SMS, arama, ileti, dosya gönderme'),
+                      l('Bilgisayarı kapatma'),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    ),
+  ];
+
+  static Widget _list(
+    String title,
+    IconData icon,
+    Color color,
+    List<String> items,
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        title,
+        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+      ),
+      for (final x in items)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 16, color: color),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  x,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.35,
+                    color: SetColors.muted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+    ],
+  );
+
+  List<Widget> _gorunum(VoiceSettings s) => [
+    Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final columns = box.maxWidth < 480 ? 2 : 4;
+          const gap = 12.0;
+          final width = (box.maxWidth - gap * (columns - 1)) / columns;
+          return Wrap(
+            spacing: gap,
+            runSpacing: gap,
+            children: [
+              for (final k in AjanSkin.values)
+                _look(k, AjanSkin.of(s.skin) == k, width),
+            ],
+          );
+        },
+      ),
+    ),
+    SetCard(
+      title: l('Açılış'),
+      children: [
+        SetRow(
+          l('Seslenince'),
+          switch (s.opening) {
+            'kure' => l('Her zaman üstte duran küçük küre olarak açılır.'),
+            'sessiz' => l('Pencere açılmaz; tepside ve bildirimde görünür.'),
+            _ => l('Tam ekran açılır.'),
+          },
+          SetSegments(s.opening, {
+            for (final o in VoiceSettings.openings) o: _openingName(o),
+          }, (v) => _save(s.copyWith(opening: v))),
+        ),
+        SetSwitch(
+          l('Oturum açılınca başla'),
+          l('Pencere açmadan başlar ve seslenmenizi bekler.'),
+          _autostart ?? false,
+          (v) async {
+            setState(() => _autostart = v);
+            await Autostart.set(v);
+          },
+        ),
+        SetSwitch(
+          l('Sistem tepsisinde kal'),
+          l('Pencere kapanınca tepside durur; oradan açılır.'),
+          s.tray,
+          (v) => _save(s.copyWith(tray: v)),
+        ),
+      ],
+    ),
+  ];
+
+  /// A look, drawn as it is on the full screen.
+  Widget _look(AjanSkin k, bool chosen, double width) => Semantics(
+    inMutuallyExclusiveGroup: true,
+    selected: chosen,
+    button: true,
+    label: k.label,
+    excludeSemantics: true,
+    onTap: () => ajan.setSkin(k.name),
+    child: SizedBox(
+      width: width,
+      child: Material(
+        color: SetColors.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(
+            color: chosen ? SetColors.accent : SetColors.line,
+            width: chosen ? 2 : 1,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => ajan.setSkin(k.name),
+          child: Column(
+            children: [
+              SizedBox(
+                height: 86,
+                child: ClipRect(
+                  child: Center(
+                    child: OverflowBox(
+                      maxWidth: double.infinity,
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          size: Size(78 * k.aspect.clamp(1.0, 2.0), 78),
+                          painter: k.figure(_still, _pose),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 4, 8, 10),
+                child: Text(
+                  k.label,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: chosen ? SetColors.text : SetColors.muted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  List<Widget> _sunucular(VoiceSettings s) => [
+    SetCard(
+      note: l(
+        'Okuyan araçlar hiç onay istemez. Geri alınamayan ya da başkasına '
+        'giden bir iş önce sorulur; “Hep izin ver” dediğiniz araçlar burada '
+        'listelenir. Claude yalnız okuyan araçları kullanabilir.',
+      ),
+      children: [
+        for (final m in McpServers.instance.all) _server(m),
+        if (McpServers.instance.all.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(18),
+            child: Text(
+              l('Henüz sunucu yok.'),
+              style: const TextStyle(color: SetColors.muted),
+            ),
+          ),
+        InkWell(
+          onTap: () => _edit(null),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 16, 14),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.add_rounded,
+                  size: 20,
+                  color: SetColors.accent,
+                ),
+                const SizedBox(width: 14),
+                Text(
+                  l('Sunucu ekle'),
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: SetColors.accent,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  ];
 
   Future<void> _probe(McpServerConfig s) async {
     setState(() => _probes[s.id] = null);
@@ -350,327 +1069,231 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final s = ajan.settings;
-    return Theme(
-      data: ThemeData.dark(useMaterial3: true).copyWith(
-        scaffoldBackgroundColor: _ground,
-        colorScheme: const ColorScheme.dark(
-          primary: _accent,
-          surface: _panel,
-          onSurface: _text,
-        ),
-        textTheme: ThemeData.dark().textTheme.apply(fontFamily: 'Inter'),
+  Widget build(BuildContext context) => Theme(
+    data: ThemeData.dark(useMaterial3: true).copyWith(
+      scaffoldBackgroundColor: SetColors.ground,
+      colorScheme: const ColorScheme.dark(
+        primary: SetColors.accent,
+        secondaryContainer: Color(0xFF26344E),
+        onSecondaryContainer: SetColors.text,
+        surface: SetColors.card,
+        onSurface: SetColors.text,
       ),
-      child: Scaffold(
-        appBar: AppBar(
-          backgroundColor: _ground,
-          title: Text(l('Yankı · Ayarlar')),
-          leading: widget.onClose == null
-              ? null
-              : IconButton(
-                  tooltip: l('Kapat'),
-                  onPressed: widget.onClose,
-                  icon: const Icon(Icons.close_rounded),
-                ),
-        ),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(32, 8, 32, 48),
+      textTheme: ThemeData.dark().textTheme.apply(
+        fontFamily: 'Inter',
+        bodyColor: SetColors.text,
+      ),
+    ),
+    child: Scaffold(
+      body: LayoutBuilder(
+        builder: (context, box) => box.maxWidth < 760
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _tabs(),
+                  Expanded(child: _page(20)),
+                ],
+              )
+            : Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _side(),
+                  Expanded(child: _page(40)),
+                ],
+              ),
+      ),
+    ),
+  );
+
+  VoidCallback? get _close =>
+      widget.onClose ??
+      (Navigator.canPop(context) ? () => Navigator.pop(context) : null);
+
+  Widget _side() => Container(
+    width: 236,
+    color: SetColors.side,
+    padding: const EdgeInsets.fromLTRB(12, 18, 12, 18),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
           children: [
-            _section(l('Genel'), [
-              _row(
-                l('Dil'),
-                l('Ekranların ve Yankı’nın dili.'),
-                DropdownButton<String>(
-                  value: const {'tr', 'en'}.contains(s.language)
-                      ? s.language
-                      : 'sistem',
-                  dropdownColor: _panel,
-                  underline: const SizedBox.shrink(),
-                  items: [
-                    DropdownMenuItem(
-                      value: 'sistem',
-                      child: Text(l('Sistem dili')),
-                    ),
-                    const DropdownMenuItem(value: 'tr', child: Text('Türkçe')),
-                    const DropdownMenuItem(value: 'en', child: Text('English')),
-                  ],
-                  onChanged: (v) => v == null
-                      ? null
-                      : ajan.saveSettings(s.copyWith(language: v)),
+            SizedBox.square(
+              dimension: 52,
+              child: CustomPaint(
+                painter: GlassOrbPainter(
+                  _still,
+                  _pose,
+                  pixel: 1 / MediaQuery.devicePixelRatioOf(context),
                 ),
               ),
-            ]),
-            _section(l('Ses'), [
-              _switch(
-                l('Sesli ajan'),
-                l('Kapalıyken Yankı konuşmaz ve dinlemez.'),
-                s.on,
-                (v) => ajan.saveSettings(s.copyWith(on: v)),
-              ),
-              _switch(
-                l('Sesle aç'),
-                l(
-                      '“Merhaba Yankı” ya da “Yankı açıl” denince açılır. Bu '
-                      'bilgisayarda tanınır (Vosk), hiçbir şey dışarı gitmez.',
-                    ) +
-                    (s.wake && _autostart == false
-                        ? ' ${l('Oturum açılınca başlaması kapalı: oturumu yeniden açınca Yankı’yı siz açana kadar dinlemez.')}'
-                        : ''),
-                s.wake,
-                (v) => ajan.saveSettings(s.copyWith(wake: v)),
-              ),
-              _row(
-                l('Açılış'),
-                l(
-                  '“Merhaba Yankı” denince Yankı nasıl açılsın. Küre ve '
-                  'penceresizde de konuşma, onay ve cevaplar çalışır.',
-                ),
-                _choice(s.opening, {
-                  for (final o in VoiceSettings.openings) o: _openingName(o),
-                }, (v) => ajan.saveSettings(s.copyWith(opening: v))),
-              ),
-              _switch(
-                l('Yalnız benim sesim'),
-                VoicePrint.instance.taught
-                    ? l(
-                        'Yankı yalnız tanıttığınız sese cevap verir: başka '
-                        'birinin sözü, televizyon ya da hoparlördeki görüşme '
-                        'yok sayılır ve onların “evet”i onay sayılmaz. Bir '
-                        'kilit değildir; kaydınız ya da çok benzer bir ses '
-                        'geçebilir.',
-                      )
-                    : l(
-                        'Önce sesinizi tanıtın: dört kısa cümle okursunuz, '
-                        'yalnız sesinizin izi bu bilgisayarda kalır.',
-                      ),
-                s.onlyMe,
-                (v) => unawaited(_onlyMe(v)),
-              ),
-              _row(
-                l('Ses izi'),
-                VoicePrint.instance.taught
-                    ? l('Tanıtıldı. Sesiniz değiştiyse yeniden tanıtın.')
-                    : s.onlyMe
-                    ? l(
-                        'Ses izi yüklenemedi. Sesli kullanım için sesinizi yeniden tanıtın veya “Yalnız benim sesim”i kapatın.',
-                      )
-                    : l('Henüz tanıtılmadı.'),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (VoicePrint.instance.taught)
-                      TextButton(
-                        onPressed: () async {
-                          await ajan.saveSettings(
-                            ajan.settings.copyWith(onlyMe: false),
-                          );
-                          await VoicePrint.instance.forget();
-                        },
-                        child: Text(l('Unut')),
-                      ),
-                    FilledButton.tonal(
-                      onPressed: ajan.voice.active
-                          ? null
-                          : () => unawaited(VoicePrintDialog.show(context)),
-                      child: Text(
-                        VoicePrint.instance.taught
-                            ? l('Yeniden tanıt')
-                            : l('Sesimi tanıt'),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              _switch(
-                l('Duyulanları günlüğe yaz'),
-                l(
-                  'Uyandırma sözü neden tutmuyor, anlamak için duyulan '
-                  'sözcükler vosk/duyulan.log dosyasına yazılır. Kapalıyken '
-                  'odadaki konuşmalar hiçbir yere yazılmaz.',
-                ),
-                s.heardLog,
-                (v) => ajan.saveSettings(s.copyWith(heardLog: v)),
-              ),
-              _switch(
-                l('Sesle kapat'),
-                l(
-                  '“Kapan”, “görüşürüz”, “teşekkürler” denince konuşma biter '
-                  've pencere de kapanır (tepsiye ya da dinlemeye döner).',
-                ),
-                s.voiceClose,
-                (v) => ajan.saveSettings(s.copyWith(voiceClose: v)),
-              ),
-              _switch(
-                l('Kulaklık'),
-                l(
-                  'Yankı konuşurken araya girilebilir; ses mikrofona geri '
-                  'dönmez.',
-                ),
-                s.headphones,
-                (v) => ajan.saveSettings(s.copyWith(headphones: v)),
-              ),
-              _row(
-                l('Görünüm'),
-                l('Tam ekranın figürü.'),
-                DropdownButton<String>(
-                  value: AjanSkin.of(s.skin).name,
-                  dropdownColor: _panel,
-                  underline: const SizedBox.shrink(),
-                  items: [
-                    for (final k in AjanSkin.values)
-                      DropdownMenuItem(value: k.name, child: Text(k.label)),
-                  ],
-                  onChanged: (v) => v == null ? null : ajan.setSkin(v),
-                ),
-              ),
-              _row(
-                l('Şehir'),
-                l('Hava durumu için (ör. Kadıköy/İstanbul).'),
-                SizedBox(
-                  width: 240,
-                  child: TextField(
-                    controller: _city,
-                    decoration: const InputDecoration(isDense: true),
-                    onSubmitted: (_) => _saveCity(),
-                    onTapOutside: (_) => _saveCity(),
-                  ),
-                ),
-              ),
-            ]),
-            _section(l('Masaüstü'), [
-              _switch(
-                l('Sistem tepsisinde kal'),
-                l(
-                  'Pencere kapanınca Yankı tepside durur; simgeye tıklayınca '
-                  'açılır, menüsünden küre, ayarlar ve çıkış seçilir.',
-                ),
-                s.tray,
-                (v) => ajan.saveSettings(s.copyWith(tray: v)),
-              ),
-              _switch(
-                l('Oturum açılınca başla'),
-                l(
-                  'Pencere açmadan başlar: tepside durur, “Sesle aç” açıksa '
-                  'uyandırma sözünü dinler.',
-                ),
-                _autostart ?? false,
-                (v) async {
-                  setState(() => _autostart = v);
-                  await Autostart.set(v);
-                },
-              ),
-            ]),
-            if (_screen != null)
-              _section(l('Bilgisayar'), [
-                _switch(
-                  l('Bilgisayarı yönetsin'),
-                  _screenError ??
-                      l(
-                        'Yankı ekranı görür, tıklar, yazar ve uygulama açar '
-                        '(LifeOS’un bilgisayar kontrolü). Bir konuşmada ilk '
-                        'ekran işinden önce bir kez onayınızı ister; Plasma da '
-                        'ilk kullanımda ekranı paylaşma izni sorar.',
-                      ),
-                  _screen!,
-                  (v) => unawaited(_setScreen(v)),
-                ),
-              ]),
-            _section(l('Modeller'), _models(s)),
-            _section(l('Programlar'), [
-              for (final p in _programs ?? const <AiStatus>[])
-                _row(
-                  p.provider.label,
-                  p.provider == AiProvider.codex
-                      ? l(
-                          'Ana ses (ChatGPT aboneliğiyle). Kurmak için: '
-                          'npm i -g @openai/codex, sonra codex login.',
-                        )
-                      : l(
-                          'Ağır işler (Claude Code). Kurmak için: '
-                          'npm i -g @anthropic-ai/claude-code, sonra claude.',
-                        ),
-                  _badge(
-                    p.usable
-                        ? l('Hazır')
-                        : p.path == null
-                        ? l('Kurulu değil')
-                        : l('Oturum açık değil'),
-                    p.usable,
-                  ),
-                ),
-              if (_programs == null)
-                const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: LinearProgressIndicator(),
-                ),
-              _row(
-                l('Gemini anahtarı'),
-                _geminiKept
-                    ? l(
-                        'Anahtar masaüstünün anahtarlığında. Codex yoksa ses '
-                        'Gemini Live ile konuşur.',
-                      )
-                    : l(
-                        'Codex yoksa ses Gemini Live ile konuşur; anahtar '
-                        'masaüstünün anahtarlığında saklanır.',
-                      ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 300,
-                      child: TextField(
-                        controller: _gemini,
-                        obscureText: true,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: _geminiKept
-                              ? l('•••••••• (kayıtlı)')
-                              : 'AIza…',
-                        ),
-                        onSubmitted: (_) => unawaited(_saveGemini()),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton.tonal(
-                      onPressed: () => unawaited(_saveGemini()),
-                      child: Text(l('Kaydet')),
-                    ),
-                  ],
-                ),
-              ),
-            ]),
-            _section(
-              l('MCP sunucuları'),
-              [
-                for (final m in McpServers.instance.all) _server(m),
-                if (McpServers.instance.all.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Text(
-                      l('Henüz sunucu yok.'),
-                      style: const TextStyle(color: _muted),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    YankiName.current,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-              ],
-              action: FilledButton.tonalIcon(
-                onPressed: () => _edit(null),
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: Text(l('Sunucu ekle')),
-              ),
-              note: l(
-                'Yankı’nın sesi ve Claude bu sunucuların araçlarını '
-                'kullanır. Okuyan araçlar hiç onay istemez. Değişiklik yapan '
-                'bir araç, “onay iste” açıksa, önce onayınızı ister: “evet” '
-                'demeniz ya da ekranda, kürede veya bildirimde seçmeniz '
-                'yeter. “Hep izin ver” dediğiniz araçlar burada listelenir. '
-                'Claude yalnız okuyan araçları kullanabilir.',
+                  Text(
+                    l('Ayarlar'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: SetColors.muted,
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
         ),
+        const SizedBox(height: 18),
+        for (final p in SettingsPart.values) _item(p, stretch: true),
+      ],
+    ),
+  );
+
+  Widget _tabs() => Container(
+    color: SetColors.side,
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+    child: SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(children: [for (final p in SettingsPart.values) _item(p)]),
+    ),
+  );
+
+  /// The chosen tab, brought into sight where the row of them is longer
+  /// than the window.
+  final _tab = GlobalKey();
+
+  void _showTab() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    final at = _tab.currentContext;
+    if (at != null && Scrollable.maybeOf(at, axis: Axis.horizontal) != null) {
+      unawaited(Scrollable.ensureVisible(at, alignment: .5));
+    }
+  });
+
+  Widget _item(SettingsPart p, {bool stretch = false}) {
+    final chosen = p == _part;
+    if (chosen && !stretch) _showTab();
+    return Padding(
+      key: chosen ? _tab : null,
+      padding: stretch
+          ? const EdgeInsets.only(bottom: 4)
+          : const EdgeInsets.only(right: 4),
+      child: Semantics(
+        selected: chosen,
+        button: true,
+        child: Material(
+          color: chosen ? SetColors.raised : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => setState(() => _part = p),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                mainAxisSize: stretch ? MainAxisSize.max : MainAxisSize.min,
+                children: [
+                  Icon(
+                    p.icon,
+                    size: 19,
+                    color: chosen ? SetColors.accent : SetColors.muted,
+                  ),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Text(
+                      p.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w500,
+                        color: chosen
+                            ? SetColors.text
+                            : const Color(0xFFC3CFDF),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
+    );
+  }
+
+  Widget _page(double side) {
+    final s = ajan.settings;
+    return ListView(
+      // Each section from its own top.
+      key: ValueKey(_part),
+      padding: EdgeInsets.fromLTRB(side, 26, side, 32),
+      children: [
+        Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              _part.label,
+                              style: const TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            _part.about,
+                            style: const TextStyle(
+                              fontSize: 13.5,
+                              color: SetColors.muted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_close case final close?)
+                      IconButton(
+                        tooltip: l('Kapat'),
+                        onPressed: close,
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 24),
+                ...switch (_part) {
+                  SettingsPart.genel => _genel(s),
+                  SettingsPart.ses => _ses(s),
+                  SettingsPart.zeka => _zeka(s),
+                  SettingsPart.bilgisayar => _bilgisayar(s),
+                  SettingsPart.gorunum => _gorunum(s),
+                  SettingsPart.sunucular => _sunucular(s),
+                },
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -682,19 +1305,13 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
         : probe.$2 == null
         ? l('{0} araç', [probe.$1])
         : l('Yanıt yok: {0}', [probe.$2]);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
-      decoration: BoxDecoration(
-        color: const Color(0x0A7FB8FF),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: _line),
-      ),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 12, 16, 12),
       child: Row(
         children: [
           Icon(
             m.builtIn ? Icons.verified_outlined : Icons.extension_outlined,
-            color: _accent,
+            color: SetColors.accent,
             size: 20,
           ),
           const SizedBox(width: 14),
@@ -718,7 +1335,7 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                   style: const TextStyle(
                     fontFamily: 'JetBrainsMono',
                     fontSize: 11.5,
-                    color: _muted,
+                    color: SetColors.muted,
                   ),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -731,7 +1348,10 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                       children: [
                         Text(
                           l('Sormadan:'),
-                          style: const TextStyle(fontSize: 12, color: _muted),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: SetColors.muted,
+                          ),
                         ),
                         for (final t in m.allowed.toList()..sort())
                           InputChip(
@@ -757,8 +1377,8 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                       style: TextStyle(
                         fontSize: 12,
                         color: probe?.$2 == null
-                            ? const Color(0xFF4ADE80)
-                            : const Color(0xFFF87171),
+                            ? SetColors.good
+                            : SetColors.bad,
                       ),
                     ),
                   ),
@@ -782,7 +1402,8 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
               icon: const Icon(Icons.delete_outline_rounded),
             ),
           ],
-          Switch(
+          const SizedBox(width: 6),
+          SetToggle(
             value: m.on && m.command.isNotEmpty,
             onChanged: m.command.isEmpty
                 ? null
@@ -823,90 +1444,6 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     await McpServers.instance.put(got);
     unawaited(_probe(got));
   }
-
-  Widget _section(
-    String title,
-    List<Widget> children, {
-    Widget? action,
-    String? note,
-  }) => Padding(
-    padding: const EdgeInsets.only(top: 24),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Text(
-              title.toUpperCase(),
-              style: const TextStyle(
-                fontSize: 12,
-                letterSpacing: 1.6,
-                fontWeight: FontWeight.w600,
-                color: _accent,
-              ),
-            ),
-            const Spacer(),
-            ?action,
-          ],
-        ),
-        if (note != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(
-              note,
-              style: const TextStyle(fontSize: 12.5, color: _muted),
-            ),
-          ),
-        const SizedBox(height: 10),
-        ...children,
-      ],
-    ),
-  );
-
-  Widget _row(String title, String detail, Widget trailing) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 8),
-    child: Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-              const SizedBox(height: 2),
-              Text(
-                detail,
-                style: const TextStyle(fontSize: 12.5, color: _muted),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 20),
-        trailing,
-      ],
-    ),
-  );
-
-  Widget _switch(
-    String title,
-    String detail,
-    bool value,
-    ValueChanged<bool> onChanged,
-  ) => _row(title, detail, Switch(value: value, onChanged: onChanged));
-
-  Widget _badge(String text, bool good) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(999),
-      color: good ? const Color(0x2216A34A) : const Color(0x22F59E0B),
-    ),
-    child: Text(
-      text,
-      style: TextStyle(
-        fontSize: 12,
-        color: good ? const Color(0xFF4ADE80) : const Color(0xFFFBBF24),
-      ),
-    ),
-  );
 }
 
 /// A server added or changed: its id, name, command line, environment.
@@ -1017,7 +1554,7 @@ class _ServerDialogState extends State<_ServerDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    backgroundColor: _panel,
+    backgroundColor: SetColors.card,
     title: Text(
       widget.server == null ? l('MCP sunucusu ekle') : l('Sunucuyu düzenle'),
     ),
@@ -1076,7 +1613,7 @@ class _ServerDialogState extends State<_ServerDialog> {
             title: Text(l('Değişiklik yapan araçlar için onay iste')),
           ),
           if (_error != null)
-            Text(_error!, style: const TextStyle(color: Color(0xFFF87171))),
+            Text(_error!, style: const TextStyle(color: SetColors.bad)),
         ],
       ),
     ),

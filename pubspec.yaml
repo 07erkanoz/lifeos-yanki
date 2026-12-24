@@ -2,7 +2,7 @@ name: lifeos_yanki
 description: "LifeOS Yankı — LifeOS'un sesli ajanı (Linux)"
 publish_to: 'none'
 
-version: 0.2.2+8
+version: 0.3.0+9
 
 environment:
   sdk: ^3.13.2
@@ -46,6 +46,7 @@ flutter:
     - assets/branding/
   shaders:
     - shaders/yanki_nebula.frag
+    - shaders/yanki_kure.frag
   fonts:
     - family: Inter
       fonts:

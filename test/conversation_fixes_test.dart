@@ -68,6 +68,12 @@ class _Session extends LiveSession {
     List<Map<String, Object?>> tools = const [],
     bool webSearch = false,
     String voice = '',
+    String model = LiveSession.standard,
+    String thinking = 'low',
+    bool eager = false,
+    String language = '',
+    List<String> words = const [],
+    bool plain = false,
   }) async {}
   @override
   void sendAudio(Uint8List pcm) => sent++;
@@ -100,6 +106,8 @@ class _AskingTools implements LiveToolBox {
   String get remembered => '';
   @override
   double get spent => 0;
+  @override
+  List<String> takeImages() => const [];
   @override
   void conversationEnded() {}
 }
@@ -189,7 +197,9 @@ void main() {
       addTearDown(() => dir.delete(recursive: true));
     });
 
-    test('the yes to the screen ends with the conversation', () async {
+    test('asked before every change, the screen asks once', () async {
+      McpClient.everyChange = true;
+      addTearDown(() => McpClient.everyChange = false);
       var asks = 0;
       final client = McpClient(
         _server(),
@@ -234,7 +244,6 @@ void main() {
       expect(asked, {
         'lifeos': null,
         'phone_sms': null,
-        'screen_click': null,
         'app_install': 'lifeos',
       });
       if (McpServers.which('lifeos') != null) {

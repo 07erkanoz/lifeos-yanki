@@ -21,11 +21,27 @@ void main() {
   test('invalid speaker profiles are not treated as enrolled', () {
     final valid = [1, ...List.filled(191, 0)];
     String profile(List<int> v, double t) => jsonEncode({'izi': v, 'esik': t});
-    expect(VoicePrint.decodePrint(profile(valid, 0.6)).$1.length, 192);
+    // Yankı 0.2's file, its mean alone, is still the person's.
+    expect(VoicePrint.decodePrint(profile(valid, 0.72)).single.length, 192);
+    expect(
+      VoicePrint.decodePrint(
+        jsonEncode({
+          'izi': valid,
+          'esik': 0.6,
+          'izler': [valid, valid],
+        }),
+      ).length,
+      3,
+    );
     for (final data in [
       profile([], 0.6),
       profile(List.filled(192, 0), 0.6),
-      profile(valid, 0),
+      jsonEncode({
+        'izi': valid,
+        'izler': [
+          [1, 2],
+        ],
+      }),
     ]) {
       expect(() => VoicePrint.decodePrint(data), throwsFormatException);
     }
@@ -91,9 +107,6 @@ void main() {
         for (var i = 0; i < 192; i++) m[0][i] + m[1][i] + m[2][i],
       ]),
     );
-    final threshold = VoicePrint.thresholdFor([
-      for (final x in m) VoicePrint.score(mean, x),
-    ]);
     for (final word in ['evet', 'hayır', 'evet onaylıyorum']) {
       final file = File('$folder/$word.pcm');
       if (!file.existsSync()) continue;
@@ -114,7 +127,10 @@ void main() {
               );
               stream.free();
               scores.add(score);
-              return score >= threshold;
+              return VoicePrint.verdictFor(
+                score,
+                VoicePrint.voiced(samples).length / VoicePrint.rate,
+              );
             })
             ..detector = vad
             ..wanted = true;
@@ -130,12 +146,10 @@ void main() {
       }
       vad.dispose();
       // ignore: avoid_print
-      print('$word scores $scores threshold $threshold');
+      print('$word scores $scores');
       expect(scores, isNotEmpty);
-      expect(
-        sent.any((p) => p.any((x) => x != 0)),
-        scores.any((x) => x >= threshold),
-      );
+      // The person's own words, however short, are never dropped.
+      expect(sent.any((p) => p.any((x) => x != 0)), isTrue);
     }
     e.free();
   }, skip: folder == null ? 'YANKI_SPEAKER not set' : null);

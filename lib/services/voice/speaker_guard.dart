@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_recorder/flutter_recorder.dart';
 
+import '../../l10n/dil.dart';
 import 'live_audio.dart';
 import 'speech_gate.dart';
 import 'voice_print.dart';
@@ -17,15 +18,24 @@ import 'voice_print.dart';
 ///   ([take]). Silence passes, so Live still hears a turn end.
 /// - Codex's voice takes the microphone itself (WebRTC): Yankı listens
 ///   alongside ([listen]) and checks each turn as it ends ([turnEnded]);
-///   another voice's turn is taken back from the conversation and its
-///   answer stopped by the caller.
+///   another voice's turn runs no tool and its answer is stopped by the
+///   caller.
+///
+/// A word like "evet" is too short to tell a voice by: such speech is taken
+/// when the conversation is the person's ([settle]) — it was opened by them
+/// and nobody else has spoken in it since. Refusing whatever could not be
+/// told made Yankı refuse the person themselves (24.12.2026).
 class SpeakerGuard {
-  SpeakerGuard._() : _verify = VoicePrint.instance.check;
+  SpeakerGuard._() : _verify = VoicePrint.instance.judge;
 
   @visibleForTesting
   SpeakerGuard.forTest(this._verify);
 
-  final Future<bool?> Function(Float32List) _verify;
+  Future<SpeakerVerdict> Function(Float32List) _verify;
+
+  @visibleForTesting
+  set verifyForTest(Future<SpeakerVerdict> Function(Float32List)? f) =>
+      _verify = f ?? VoicePrint.instance.judge;
   static final instance = SpeakerGuard._();
 
   /// Set from the settings (onlyMe).
@@ -38,6 +48,30 @@ class SpeakerGuard {
 
   bool get active => _wanted;
 
+  /// The conversation is the person's: they opened it (their voice woke
+  /// Yankı, or they pressed its button), and no other voice was heard in it
+  /// since they last spoke.
+  bool _theirs = true;
+
+  /// [verdict] as yes or no: null when nobody can be told at all (no voice
+  /// taught, the model or the microphone not working), which is said to the
+  /// person rather than taken for another's voice.
+  bool? settle(SpeakerVerdict verdict) {
+    switch (verdict) {
+      case SpeakerVerdict.mine:
+        return _theirs = true;
+      case SpeakerVerdict.other:
+        return _theirs = false;
+      case SpeakerVerdict.unsure:
+        return _theirs;
+      case SpeakerVerdict.unknown:
+        return null;
+    }
+  }
+
+  /// A new conversation, opened by the person.
+  void opened() => _theirs = true;
+
   final _recent = RecentSound(keep: const Duration(seconds: 20));
   DateTime? _speechFrom;
 
@@ -46,9 +80,14 @@ class SpeakerGuard {
   StreamSubscription<AudioDataContainer>? _in;
   bool _opened = false;
 
+  /// Why Yankı's own ear could not be opened, as the person reads it; null
+  /// when it listens.
+  String? trouble;
+
   /// Opens the microphone for checking (PipeWire gives it to WebRTC and
   /// to Yankı at once). Nothing when the guard is off.
   Future<void> listen() async {
+    trouble = null;
     if (!active || _in != null) return;
     try {
       final recorder = Recorder.instance;
@@ -67,6 +106,7 @@ class SpeakerGuard {
       recorder.startStreamingData();
     } catch (e) {
       debugPrint('Yankı · ses izi dinlenemedi: $e');
+      trouble = l('Sesiniz denetlenemiyor: mikrofon ikinci kez açılamadı.');
     }
   }
 
@@ -92,20 +132,38 @@ class SpeakerGuard {
   /// The voice service heard speech begin.
   void turnStarted() => _speechFrom = DateTime.now();
 
+  /// Speech the service tells of late began up to this long before.
+  static const _late = Duration(milliseconds: 1300);
+
   /// The voice service heard speech end: whether it was the person's
-  /// (true while the guard is off; null when it cannot be told).
-  Future<bool?> turnEnded() async {
+  /// (true while the guard is off; null when nobody can be told).
+  /// [overVoice]: Yankı was speaking then, and its own voice from the
+  /// loudspeaker may be in the sound; such a stretch is never taken for
+  /// another person's.
+  Future<bool?> turnEnded({bool overVoice = false}) async {
     if (!active) return true;
     final from = _speechFrom;
     _speechFrom = null;
-    // The service notices speech late and its end ~0.5 s late: a little
-    // before is taken, the silence after is not.
-    final spoken = from == null
-        ? const Duration(seconds: 2)
-        : DateTime.now().difference(from) + const Duration(milliseconds: 300);
-    final ms = spoken.inMilliseconds.clamp(1000, 15000);
-    return VoicePrint.instance.check(_recent.last(Duration(milliseconds: ms)));
+    final spoken =
+        (from == null
+            ? const Duration(seconds: 2)
+            : DateTime.now().difference(from)) +
+        _late;
+    final ms = spoken.inMilliseconds.clamp(1500, 12000);
+    // Nothing recorded: the ear is shut, which is not a voice unsure of.
+    final sound = _recent.last(Duration(milliseconds: ms));
+    if (sound.isEmpty) return null;
+    final verdict = await _verify(sound);
+    return settle(
+      overVoice && verdict == SpeakerVerdict.other
+          ? SpeakerVerdict.unsure
+          : verdict,
+    );
   }
+
+  /// Sound for [turnEnded], for the tests.
+  @visibleForTesting
+  void hearForTest(Float32List samples) => _recent.add(samples);
 
   // ── Gemini: held until checked ──────────────────────────────────────
 
@@ -117,6 +175,10 @@ class SpeakerGuard {
   int _leadBytes = 0;
   static final _minimum =
       VoicePrint.rate * VoicePrint.shortest.inMilliseconds ~/ 1000;
+
+  /// How much speech is held before it is judged: at a second and a half a
+  /// voice is told much better than at one.
+  static const _enough = VoicePrint.rate * 3 ~/ 2;
   final _next = <(Uint8List, void Function(Uint8List))>[];
   // 400 ms of mono 16-bit audio.
   static const _maxLeadBytes = VoicePrint.rate * 2 * 400 ~/ 1000;
@@ -164,8 +226,7 @@ class SpeakerGuard {
         _held.add(pcm);
         _heldSpeech += pcm.length ~/ 2;
         _ended = !speaking;
-        if (_heldSpeech >= VoicePrint.rate ||
-            (_ended && _heldSpeech >= _minimum)) {
+        if (_heldSpeech >= _enough || (_ended && _heldSpeech >= _minimum)) {
           _turn = _Turn.checking;
           unawaited(_check(send, _generation));
         }
@@ -190,10 +251,9 @@ class SpeakerGuard {
     for (final p in _held) {
       samples.addPcm(p);
     }
-    final mine = await _verify(
-      samples.last(const Duration(milliseconds: 1500)),
-    );
+    final verdict = await _verify(samples.last(const Duration(seconds: 3)));
     if (generation != _generation || _turn != _Turn.checking) return;
+    final mine = settle(verdict);
     if (mine == true) {
       for (final p in _held) {
         send(p);

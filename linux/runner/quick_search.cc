@@ -85,6 +85,27 @@ static void quick_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
       gtk_window_set_startup_id(state->window, fl_value_get_string(value));
     gtk_window_present(state->window);
     fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (g_strcmp0(method, "inputRegion") == 0) {
+    // The part of the window that takes the mouse: the floating orb is
+    // small in a window kept large enough for its words, and what is under
+    // the clear part stays the desktop's.
+    auto* args = fl_method_call_get_args(call);
+    cairo_region_t* region = nullptr;
+    if (args && fl_value_get_type(args) == FL_VALUE_TYPE_LIST && fl_value_get_length(args) == 4) {
+      cairo_rectangle_int_t area;
+      int* sides[] = {&area.x, &area.y, &area.width, &area.height};
+      bool whole = true;
+      for (size_t i = 0; i < 4; i++) {
+        auto* side = fl_value_get_list_value(args, i);
+        if (fl_value_get_type(side) != FL_VALUE_TYPE_INT) whole = false;
+        else *sides[i] = static_cast<int>(fl_value_get_int(side));
+      }
+      if (whole) region = cairo_region_create_rectangle(&area);
+    }
+    gtk_widget_input_shape_combine_region(GTK_WIDGET(state->window), region);
+    if (region) cairo_region_destroy(region);
+    gtk_widget_queue_draw(GTK_WIDGET(state->window));
+    fl_method_call_respond_success(call, nullptr, nullptr);
   } else if (g_strcmp0(method, "register") == 0) {
     GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(state->window));
     if (!GDK_IS_X11_DISPLAY(display)) {

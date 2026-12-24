@@ -13,6 +13,7 @@ import 'live_usage.dart';
 import 'ajan_approval.dart';
 import 'speaker_guard.dart';
 import 'speech_gate.dart';
+import 'yanki_name.dart';
 
 enum LiveState {
   /// The microphone is shut.
@@ -86,13 +87,22 @@ String ajanFolio() =>
     'onaylanmamışsa denetlenmesi gerektiğini belirt. Evrak listesi '
     'sayfalıdır ve en yeniden eskiye gelir: aradığını “ara” ile bul.';
 
-/// What the voice may do beyond reading, and how: only when asked, and
-/// only once the person said yes.
+/// What the voice may do beyond reading, and how. It asked before every
+/// step until 0.2.2 and was of no use so (24.12.2026): what can be undone is
+/// done at once, and the few things that cannot, or that reach someone else,
+/// are asked by the tool itself ([McpClient.asks]).
 String ajanWrites() =>
-    'Kullanıcı isterse ajandaya görev ya da süre (ajanda_ekle), not '
-    '(not_ekle) ve dosya notu (dosya_notu_ekle) ekleyebilirsin. Yazmadan '
-    'önce ne yazacağını tarihiyle kısaca oku ve “kaydedeyim mi?” diye sor; '
-    'açıkça evet demeden yazma, kendiliğinden hiçbir şey ekleme. lifeos_ '
+    'Kullanıcı bir şey istediyse onay sorma, hemen yap ve ne yaptığını tek '
+    'cümleyle söyle: site, uygulama, müzik ya da pencere açma, ekranda '
+    'çalışma, ses, parlaklık, ajandaya kayıt ve not böyledir. Geri '
+    'alınamayan ya da başkasına giden işlerde (silme, kaldırma, kurma, '
+    'güncelleme, sistem ayarı, SMS, arama, ileti, dosya gönderme, kapatma) '
+    'araç onayı kendisi ister: ne yapacağını alıcısı ve metniyle söyleyip '
+    'aracı hemen çağır, ayrıca “yapayım mı?” diye sorma; araç kullanıcının '
+    '“evet” demesini bekler. Onaylanmazsa ısrar etme. İstenmeyen hiçbir '
+    'şeyi kendiliğinden ekleme, silme ya da gönderme. '
+    'Ajandaya görev ya da süre ajanda_ekle, not not_ekle, dosya notu '
+    'dosya_notu_ekle iledir. lifeos_ '
     'ile başlayan araçlar LifeOS Linux’undur: bilgisayarın kendisi '
     '(sorunlar, e-imza kartı ve okuyucusu, yazıcı, servisler) ve '
     '~/.ssh/config’teki sunucular; bilgisayar ve sunucu sorularında onlara '
@@ -102,15 +112,26 @@ String ajanWrites() =>
     '(lifeos_phone_: arama, çalan aramayı cevaplama ya da kapatma, SMS okuma '
     've gönderme, rehber), LifeOS İleti (lifeos_chat_), yakındaki cihazlar '
     '(“telefonumu bul” denince lifeos_nearby_ring), televizyon '
-    '(lifeos_cast_, lifeos_tv_) ve depremler (lifeos_earthquakes). SMS ya da '
-    'ileti göndermeden önce alıcıyı ve metni, aramadan önce kimi '
-    'arayacağını söyle; numarayı rehberden bul, tahmin etme. Okuduğun '
-    'mesajları gereğinden uzun okuma. Başka önekli araçlar kullanıcının '
-    'eklediği MCP sunucularınındır; açıklamalarındaki işler için kullan. '
-    'Değişiklik yapan araçlar kullanıcının onayını ister: önce ne yapacağını '
-    'söyle, aracı çağır, kullanıcının “evet” demesini ya da Onayla’ya '
-    'basmasını bekle; onaylanmazsa ısrar etme. Hiçbir şeyi kendiliğinden '
-    'silme ya da dışarı gönderme.';
+    '(lifeos_cast_, lifeos_tv_) ve depremler (lifeos_earthquakes). Numarayı '
+    'rehberden bul, tahmin etme. Okuduğun mesajları gereğinden uzun okuma. '
+    'Başka önekli araçlar kullanıcının eklediği MCP sunucularınındır; '
+    'açıklamalarındaki işler için kullan.';
+
+/// How to work on the computer quickly: each look and each step apart is
+/// another turn of the model, one to two seconds; the tools themselves take
+/// a few hundredths (24.12.2026).
+String ajanScreen() =>
+    'Bilgisayarda bir iş yaparken hızlı ol. Site açmak için site_ac, '
+    'uygulama açmak için lifeos_app_open kullan; simgesini ya da adres '
+    'çubuğunu ekranda arama. Pencerede önce lifeos_screen_elements’e bak ve '
+    'öğelere numarasıyla eriş; ekran görüntüsünü (lifeos_screen_shot) yalnız '
+    'liste boşsa ya da resme bakman gerekiyorsa al. Sonucunu görmeden '
+    'yapılabilecek adımları (alana yaz, enter, düğmeye tıkla) tek '
+    'lifeos_screen_batch ile yap, tek tek çağırma. Yaptığın her adımı '
+    'anlatma, bitince söyle. Ekranda geri alınamayan son adımdan (gönder, '
+    'sil, satın al, öde) hemen önce dur ve kullanıcıdan “evet” iste. '
+    'lifeos_screen_ araçları kapalıysa kullanıcıya Yankı’nın ayarlarında '
+    '“Bilgisayarı yönetsin”i açmasını söyle.';
 
 /// Not only a tool reader: a general assistant.
 String ajanWorld() =>
@@ -182,11 +203,20 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   bool headphones;
   String voice;
 
+  /// Which Live model, how hard the extended one thinks, and whether a
+  /// quiet sound already counts as speech (Settings › Gemini).
+  String model = LiveSession.standard, thinking = 'low';
+  bool eager = false;
+
+  /// A model refused the language or the words to listen for: not sent to
+  /// it again.
+  final _plain = <String>{};
+
   static const _mostSameSession = 3;
   static const _contextLines = 8, _contextChars = 300;
 
-  static const instructionEn =
-      'You are Yankı: LifeOS’s voice assistant on the user’s computer. '
+  static String get instructionEn =>
+      'You are ${YankiName.current}: LifeOS’s voice assistant on the user’s computer. '
       'Always speak English, briefly, naturally and politely. Answer with '
       'the tools; never make things up, and when the tools you have are not '
       'enough, search first with ${FolioLiveTools.findTool}. Hand heavy work '
@@ -197,8 +227,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       '${FolioLiveTools.askText}. The notes below are in Turkish; follow '
       'them, but always answer in English.';
 
-  static const instruction =
-      'Sen Yankı’sın: LifeOS’un, kullanıcının bilgisayarındaki sesli '
+  static String get instruction =>
+      'Adın ${YankiName.current}: LifeOS’un, kullanıcının bilgisayarındaki sesli '
       'yardımcısısın. Türkçe, kısa ve doğal konuş; “siz” diye hitap et. '
       'Soruları araçlarla cevapla; bilmediğini uydurma, '
       'elindeki araçlar yetmezse önce ${FolioLiveTools.findTool} ile ara. '
@@ -287,6 +317,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       _guardDetector ??= await _detector();
       guard.detector = _guardDetector;
       guard.reset();
+      guard.opened();
       await microphone.open(_fromMicrophone);
       _clock = Timer.periodic(const Duration(milliseconds: 250), (_) => tick());
     } catch (e) {
@@ -358,29 +389,51 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         ),
       );
     }
-    final events = LiveEvents();
-    final s = _newSession(events);
-    events
-      ..audio = _fromLive
-      ..heard = _heard
-      ..said = _said
-      ..interrupted = _interrupted
-      ..turnComplete = (() => _turnComplete(s))
-      ..tools = ((calls) => _tools(s, calls))
-      ..usage = ((u) => _turn = LiveCost.of(u))
-      ..goingAway = (() => unawaited(_renew()))
-      ..closed = ((why) => _closed(s, why));
-    await s.connect(
-      key: key,
-      instruction:
-          '${Dil.en ? instructionEn : instruction} ${ajanDates(DateTime.now())} ${ajanFolio()} ${ajanWrites()} '
-          '${ajanWorld()}'
-          '${context(lines)}${tools.remembered}',
-      tools: await tools.declarations(),
-      voice: voice,
-      webSearch: true,
-    );
-    return s;
+    final declared = await tools.declarations();
+    final model = this.model;
+    Future<LiveSession> open({required bool plain}) async {
+      final events = LiveEvents();
+      final s = _newSession(events);
+      events
+        ..audio = _fromLive
+        ..heard = _heard
+        ..said = _said
+        ..interrupted = _interrupted
+        ..turnComplete = (() => _turnComplete(s))
+        ..tools = ((calls) => _tools(s, calls))
+        ..usage = ((u) => _turn = LiveCost.of(u))
+        ..goingAway = (() => unawaited(_renew()))
+        ..closed = ((why) => _closed(s, why));
+      await s.connect(
+        key: key,
+        instruction:
+            '${Dil.en ? instructionEn : instruction} ${ajanDates(DateTime.now())} ${ajanFolio()} ${ajanWrites()} '
+            '${ajanScreen()} ${ajanWorld()}'
+            '${context(lines)}${tools.remembered}',
+        tools: declared,
+        voice: voice,
+        webSearch: true,
+        model: model,
+        thinking: thinking,
+        eager: eager,
+        language: Dil.en ? 'en-US' : 'tr-TR',
+        words: [YankiName.current, 'LifeOS', 'Folio', 'UYAP', 'UETS'],
+        plain: plain,
+      );
+      return s;
+    }
+
+    if (_plain.contains(model)) return open(plain: true);
+    try {
+      return await open(plain: false);
+    } on LiveFailure catch (e) {
+      // 1007: something in the setup this model does not take. The language
+      // and the words are helps; without them it still talks.
+      if (e.code != 1007) rethrow;
+      final s = await open(plain: true);
+      _plain.add(model);
+      return s;
+    }
   }
 
   Future<void> _openSession() async {
@@ -631,7 +684,13 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
           .then((r) => r, onError: (Object e) => {'hata': '$e'})
           .then((response) {
             _lastActivity = DateTime.now();
+            final images = tools.takeImages();
             if (identical(_session, s) && s.open) {
+              // The picture first: the answer tells the model to look at it.
+              for (final url in images) {
+                final m = RegExp(r'^data:([^;]+);base64,').firstMatch(url);
+                if (m != null) s.sendImage(url.substring(m.end), m[1]!);
+              }
               s.answerTools([
                 {'id': c.id, 'name': c.name, 'response': response},
               ]);

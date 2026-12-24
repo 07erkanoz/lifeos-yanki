@@ -3,6 +3,9 @@ import 'dart:io';
 /// The API services Yankı asks itself, with the person's own key.
 enum ApiService { gemini }
 
+/// What the service said of a key.
+enum KeyCheck { works, refused, unreachable }
+
 /// Keys kept in the desktop's keyring (libsecret, `secret-tool`), never in
 /// a file; `GEMINI_API_KEY` in the environment stands in for one.
 abstract final class GroqChat {
@@ -23,6 +26,34 @@ abstract final class GroqChat {
       return r.exitCode == 0 && k.isNotEmpty ? k : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Whether Google takes [key]: its list of models asked for, which costs
+  /// nothing.
+  static Future<KeyCheck> check(String key) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await client.getUrl(
+        Uri.parse(
+          'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        ),
+      );
+      request.headers.set('x-goog-api-key', key.trim());
+      final response = await request.close().timeout(
+        const Duration(seconds: 15),
+      );
+      await response.drain<void>();
+      return switch (response.statusCode) {
+        200 => KeyCheck.works,
+        400 || 401 || 403 => KeyCheck.refused,
+        _ => KeyCheck.unreachable,
+      };
+    } catch (_) {
+      return KeyCheck.unreachable;
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -49,7 +80,8 @@ abstract final class GroqChat {
       ]);
       p.stdin.write(value.trim());
       await p.stdin.close();
-      return await p.exitCode == 0;
+      // Read back: a keyring that is shut can say it was kept.
+      return await p.exitCode == 0 && await key(service) != null;
     } catch (_) {
       return false;
     }

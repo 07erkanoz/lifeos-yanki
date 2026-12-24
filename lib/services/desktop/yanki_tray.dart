@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:tray_manager/legacy.dart';
 
 import '../../l10n/dil.dart';
+import '../voice/yanki_name.dart';
 
 /// Yankı's icon in the system tray (StatusNotifierItem: KDE's panel, or
 /// GNOME with the AppIndicator extension): a click opens it, the menu
@@ -52,7 +53,7 @@ class YankiTray with TrayListener {
             MenuItem.separator(),
             MenuItem.checkbox(
               key: 'sesle',
-              label: l('“Merhaba Yankı” ile aç'),
+              label: l('“Merhaba {0}” ile aç', [YankiName.current]),
               checked: wake,
             ),
             MenuItem(key: 'ayar', label: l('Ayarlar')),

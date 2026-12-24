@@ -15,14 +15,17 @@ import 'services/desktop/yanki_tray.dart';
 import 'services/mcp/mcp_client.dart';
 import 'services/voice/ajan_bridge.dart';
 import 'services/voice/ajan_approval.dart';
+import 'services/voice/ajan_tools.dart';
 import 'services/voice/ajan_voice.dart' show stopWordHeard;
 import 'services/voice/folio_ajan.dart';
 import 'services/voice/speaker_guard.dart';
 import 'services/voice/voice_print.dart';
 import 'services/voice/wake_word.dart';
+import 'services/voice/yanki_name.dart';
 import 'ui/desktop/ajan_float.dart' show ajanFloatOpen;
 import 'ui/desktop/jarvis_view.dart';
 import 'ui/desktop/yanki_figures.dart';
+import 'ui/desktop/yanki_glass.dart';
 import 'ui/desktop/yanki_orb.dart';
 import 'ui/settings/yanki_settings.dart';
 import 'ui/theme/app_theme.dart';
@@ -70,6 +73,7 @@ Future<void> runAjanApp(List<String> arguments) async {
   await AiSettings.load();
   await VoicePrint.instance.load();
   await DotFieldBackdrop.load();
+  await GlassOrbPainter.load();
   await AjanBridge.setShown(false);
   runApp(
     AjanApp(
@@ -153,6 +157,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
       if (widget.hidden && _mode == _Mode.hidden && !_stays) await _quit();
     }());
     FolioAjan.beforeVoice = WakeWord.instance.pause;
+    AjanToolHost.beforeDesktop = _toDesktop;
     WakeWord.instance.onWake = _woken;
     ajan.addListener(_followWake);
     AiSettings.on.addListener(_followWake);
@@ -200,6 +205,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     Dil.set(ajan.settings.language);
     unawaited(_followTray());
     final wake = WakeWord.instance;
+    wake.name = YankiName.current;
     wake.onlyMe = ajan.settings.onlyMe;
     wake.keepHeard = ajan.settings.heardLog;
     SpeakerGuard.instance.wanted = ajan.settings.onlyMe;
@@ -213,7 +219,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     }
   }
 
-  /// "Merhaba Yankı": from nothing, as Settings › Ses › Açılış says (the
+  /// "Merhaba Yankı": from nothing, as Settings › Görünüm › Seslenince says (the
   /// orb, no window at all, or the full screen); in a window already, the
   /// conversation.
   Future<void> _woken() async {
@@ -294,12 +300,30 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
   /// always on top; the conversation goes on in it.
   Future<void> _background() => _compact();
 
+  /// Yankı is about to work on the desktop: its full screen makes itself
+  /// small, as it would cover what is opened and clicked (24.12.2026), and
+  /// the keyboard is the desktop's.
+  Future<void> _toDesktop() async {
+    if (!ajan.settings.shrink) return;
+    try {
+      if (_mode == _Mode.full) {
+        await _compact(handBack: true).timeout(const Duration(seconds: 3));
+        // The full screen is off the picture before it is looked at.
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      } else if (_mode == _Mode.compact && await windowManager.isFocused()) {
+        await KwinPlacement.handBack().timeout(const Duration(seconds: 1));
+      }
+    } catch (_) {}
+  }
+
   /// The floating orb.
-  Future<void> _compact() async {
+  Future<void> _compact({bool handBack = false}) async {
     if (_switching || _mode == _Mode.compact) return;
     _switching = true;
     try {
       final from = _mode;
+      // The settings laid over the full screen would stay over the orb.
+      if (_inSettings) _navigator.currentState?.popUntil((r) => r.isFirst);
       setState(() => _mode = _Mode.compact);
       ajanFloatOpen.value = true;
       if (await windowManager.isFullScreen()) {
@@ -323,7 +347,8 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
       }
       // Wayland: what GTK cannot ask of KWin (above others, out of the
       // task manager, top right), a KWin script does.
-      unawaited(KwinPlacement.orb(true));
+      final placed = KwinPlacement.orb(true, handBack: handBack);
+      handBack ? await placed : unawaited(placed);
     } finally {
       _switching = false;
     }
@@ -451,9 +476,8 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
   }
 
   @override
-  void onWindowClose() => unawaited(
-    _mode == _Mode.settings ? _settingsClosed() : _hide(),
-  );
+  void onWindowClose() =>
+      unawaited(_mode == _Mode.settings ? _settingsClosed() : _hide());
 
   @override
   void dispose() {

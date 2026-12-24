@@ -1,3 +1,5 @@
+import 'dart:ui' show Rect;
+
 import 'package:flutter/services.dart';
 
 /// The window's native side (linux/runner/quick_search.cc): `activate`
@@ -10,4 +12,19 @@ import 'package:flutter/services.dart';
 /// "Ayarlar" action are there).
 abstract final class GlobalShortcut {
   static const channel = MethodChannel('tr.com.lifeos.yanki/quick_search');
+
+  /// Only [area] of the window takes the mouse; what is under the rest of
+  /// it is clicked as if the window were not there. Null: all of it.
+  static Future<void> touchable(Rect? area) async {
+    try {
+      await channel.invokeMethod('inputRegion', [
+        if (area != null) ...[
+          area.left.floor(),
+          area.top.floor(),
+          area.width.ceil(),
+          area.height.ceil(),
+        ],
+      ]);
+    } catch (_) {}
+  }
 }

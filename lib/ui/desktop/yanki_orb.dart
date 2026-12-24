@@ -1,16 +1,19 @@
 import 'dart:async';
+import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../l10n/dil.dart';
+import '../../services/desktop/global_shortcut.dart';
+import '../../services/desktop/kwin_placement.dart';
 import '../../services/voice/ajan_approval.dart';
 import '../../services/voice/folio_ajan.dart';
 import '../../services/voice/live_conversation.dart';
+import '../../services/voice/yanki_name.dart';
 import 'ajan_skins.dart';
-import 'yanki_figures.dart';
+import 'yanki_glass.dart';
 
 /// The voice's moment, as the figures show it.
 AjanMood moodOf(FolioAjan ajan) {
@@ -36,9 +39,14 @@ String moodWord(FolioAjan ajan) {
   };
 }
 
-/// Yankı made small: a pill floating over the desktop, always on top. The
-/// orb lives and listens; a touch talks or stops; drag it anywhere; the
-/// arrow brings back the full screen.
+/// Yankı made small: a drop of glass floating over the desktop, always on
+/// top. Quiet, it is the orb alone; what is heard and said opens beside it
+/// in one capsule and closes again by itself. A touch talks or stops, it is
+/// dragged anywhere, and the arrow brings back the full screen.
+///
+/// Its window is as large as the capsule at its largest and never changes
+/// size, which would make it jump; only the part that is drawn takes the
+/// mouse ([GlobalShortcut.touchable]).
 class YankiOrb extends StatefulWidget {
   const YankiOrb({
     super.key,
@@ -49,7 +57,17 @@ class YankiOrb extends StatefulWidget {
   final FolioAjan ajan;
   final VoidCallback onFull, onClose;
 
-  static const size = Size(440, 132);
+  static const size = Size(424, 184);
+
+  /// From the orb's middle to its window's nearest edges
+  /// ([KwinPlacement.middle]).
+  static const _middle = 54.0;
+
+  /// The orb's square with its glow; the capsule around it.
+  static const _room = 84.0, _capsule = 76.0, _tall = 150.0;
+
+  /// The capsule's edge from the window's.
+  static const _edge = _middle - _capsule / 2;
 
   @override
   State<YankiOrb> createState() => _YankiOrbState();
@@ -69,11 +87,20 @@ class _YankiOrbState extends State<YankiOrb>
   final _motion = AjanMotion();
   final _focus = FocusNode(debugLabel: 'Yankı');
   double _last = 0;
-  bool _hover = false, _focused = false, _still = false, _ring = false;
+  bool _hover = false, _ring = false, _down = false, _still = false;
+
+  /// Something was just heard or said: the capsule is open until it has
+  /// been read.
+  bool _fresh = true;
+  Timer? _read;
+  String _seen = '';
+  Rect? _touch;
 
   /// A frame of the calm orb this often: its slow breath reads the same,
   /// and the desktop is not woken sixty times a second for it.
-  static const _idleStep = Duration(milliseconds: 66);
+  static const _idleStep = Duration(milliseconds: 50);
+
+  static const _move = Duration(milliseconds: 380);
 
   FolioAjan get ajan => widget.ajan;
 
@@ -82,6 +109,14 @@ class _YankiOrbState extends State<YankiOrb>
     super.initState();
     ajan.addListener(_changed);
     Dil.current.addListener(_changed);
+    KwinPlacement.corner.addListener(_changed);
+    unawaited(
+      GlassOrbPainter.load().then((_) {
+        if (mounted) setState(() {});
+      }),
+    );
+    _seen = _line;
+    _readFor(const Duration(seconds: 5));
     // The orb is where an ask is shown when Yankı is not full screen.
     AjanApprovals.instance
       ..shown += 1
@@ -130,19 +165,37 @@ class _YankiOrbState extends State<YankiOrb>
     }
   }
 
+  void _readFor(Duration time) {
+    _fresh = true;
+    _read?.cancel();
+    _read = Timer(time, () {
+      if (mounted) setState(() => _fresh = false);
+    });
+  }
+
   void _changed() {
     if (!mounted) return;
     _pace();
+    if (_line != _seen) {
+      _seen = _line;
+      // Long enough to read it: a long answer stays longer.
+      _readFor(
+        Duration(milliseconds: (4000 + _seen.length * 30).clamp(4000, 12000)),
+      );
+    }
     setState(() {});
   }
 
   @override
   void dispose() {
+    unawaited(GlobalShortcut.touchable(null));
     ajan.removeListener(_changed);
     Dil.current.removeListener(_changed);
+    KwinPlacement.corner.removeListener(_changed);
     AjanApprovals.instance
       ..shown -= 1
       ..removeListener(_changed);
+    _read?.cancel();
     _slow?.cancel();
     _ticker.dispose();
     _clock.dispose();
@@ -152,150 +205,94 @@ class _YankiOrbState extends State<YankiOrb>
 
   void _talk() => ajan.settings.on ? ajan.toggleTalk() : widget.onFull();
 
+  /// By the mouse: the keyboard goes back to the window under the orb.
+  void _tapped() {
+    _talk();
+    if (ajan.settings.on) unawaited(KwinPlacement.handBack());
+  }
+
   String get _line {
+    if (ajan.voice.error case final e?) return e;
     for (final l in ajan.voice.lines.reversed) {
       if (l.text.trim().isNotEmpty) return l.text.trim();
     }
-    return ajan.voice.error ?? l('Yankı burada. Konuşmak için küreye dokunun.');
+    if (!ajan.settings.on) return l('Ses kapalı: Ayarlar › Ses');
+    return l('{0} burada. Konuşmak için küreye dokunun.', [YankiName.current]);
   }
 
-  /// Whether there is anything to read beside the orb.
-  bool get _hasWords =>
+  bool get _open =>
       AjanApprovals.instance.asking != null ||
-      ajan.voice.active ||
       ajan.voice.error != null ||
       ajan.asking ||
-      ajan.voice.lines.isNotEmpty;
+      ajan.voice.state == LiveState.speaking ||
+      _fresh ||
+      _hover ||
+      _ring;
+
+  /// The capsule in its window: round about the orb, or drawn out.
+  Rect _shape(OrbCorner at, bool open, bool tall) {
+    const edge = YankiOrb._edge;
+    final w = open ? YankiOrb.size.width - edge * 2 : YankiOrb._capsule;
+    final h = open && tall ? YankiOrb._tall : YankiOrb._capsule;
+    return Rect.fromLTWH(
+      at.right ? YankiOrb.size.width - edge - w : edge,
+      at.low ? YankiOrb.size.height - edge - h : edge,
+      w,
+      h,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final mood = moodOf(ajan);
-    final glow = switch (mood) {
-      AjanMood.speaking => 1.0,
-      AjanMood.listening => .75,
-      AjanMood.working => .85,
-      AjanMood.idle => .45,
-    };
-    const orb = 116.0;
-    // Shown to the mouse over it, and to the keyboard inside it.
-    final tools = _hover || _focused;
-    final words = _hasWords || tools;
+    final at = KwinPlacement.corner.value;
+    final ask = AjanApprovals.instance.asking;
+    final open = _open, tall = ask != null;
+    final shape = _shape(at, open, tall);
+    if (shape != _touch) {
+      _touch = shape;
+      unawaited(GlobalShortcut.touchable(shape));
+    }
+    const room = YankiOrb._room, middle = YankiOrb._middle;
+    final move = _still ? Duration.zero : _move;
     return Material(
       type: MaterialType.transparency,
       child: DefaultTextStyle(
         style: const TextStyle(
           fontFamily: 'Inter',
-          color: Color(0xFFE3F4FF),
+          color: Color(0xFFE8F1FC),
           decoration: TextDecoration.none,
         ),
-        child: MouseRegion(
-          onEnter: (_) => setState(() => _hover = true),
-          onExit: (_) => setState(() => _hover = false),
-          child: Focus(
-            canRequestFocus: false,
-            skipTraversal: true,
-            onFocusChange: (f) => setState(() => _focused = f),
+        child: SizedBox.fromSize(
+          size: YankiOrb.size,
+          child: MouseRegion(
+            onEnter: (_) => setState(() => _hover = true),
+            onExit: (_) => setState(() => _hover = false),
             child: GestureDetector(
               onPanStart: (_) => windowManager.startDragging(),
-              onDoubleTap: widget.onFull,
-              child: SizedBox(
-                width: YankiOrb.size.width,
-                height: YankiOrb.size.height,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    // The words: a glass card that comes out from behind the orb.
-                    Positioned(
-                      left: orb * .62,
-                      right: 6,
-                      top: 18,
-                      bottom: 18,
-                      child: AnimatedSlide(
-                        offset: words ? Offset.zero : const Offset(-.12, 0),
-                        duration: const Duration(milliseconds: 420),
-                        curve: Curves.easeOutCubic,
-                        child: AnimatedOpacity(
-                          opacity: words ? 1 : 0,
-                          duration: const Duration(milliseconds: 320),
-                          child: _card(),
-                        ),
-                      ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  AnimatedPositioned.fromRect(
+                    rect: shape,
+                    duration: move,
+                    curve: Curves.easeOutCubic,
+                    child: _Capsule(
+                      open: open,
+                      tall: tall,
+                      duration: move,
+                      child: _inside(at, ask, open),
                     ),
-                    // The orb, glowing on its own.
-                    Positioned(
-                      left: 8,
-                      top: (YankiOrb.size.height - orb) / 2,
-                      width: orb,
-                      height: orb,
-                      child: Semantics(
-                        button: true,
-                        label: l('Yankı: {0}', [moodWord(ajan)]),
-                        hint: ajan.settings.on
-                            ? (ajan.voice.active
-                                  ? l('Konuşmayı bitir')
-                                  : l('Konuşmayı başlat'))
-                            : l('Tam ekran'),
-                        excludeSemantics: true,
-                        onTap: _talk,
-                        child: FocusableActionDetector(
-                          focusNode: _focus,
-                          autofocus: true,
-                          mouseCursor: SystemMouseCursors.click,
-                          onShowFocusHighlight: (v) =>
-                              setState(() => _ring = v),
-                          actions: {
-                            ActivateIntent: CallbackAction<ActivateIntent>(
-                              onInvoke: (_) {
-                                _talk();
-                                return null;
-                              },
-                            ),
-                          },
-                          child: GestureDetector(
-                            onTap: _talk,
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 500),
-                              curve: Curves.easeOutCubic,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: const RadialGradient(
-                                  colors: [
-                                    Color(0xFF0E2E78),
-                                    Color(0xFF061331),
-                                    Color(0xFF030919),
-                                  ],
-                                  stops: [0, .62, 1],
-                                ),
-                                // Brighter and thicker with the keyboard on it (not when
-                                // it only holds focus under the mouse).
-                                border: Border.all(
-                                  color: const Color(0xFF3CDCFF).withValues(
-                                    alpha: _ring ? .9 : .18 + glow * .35,
-                                  ),
-                                  width: _ring ? 2 : 1.2,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: const Color(0xFF2E6BFF)
-                                        .withValues(alpha: .25 + glow * .35),
-                                    blurRadius: 14 + glow * 14,
-                                  ),
-                                ],
-                              ),
-                              child: ClipOval(
-                                child: RepaintBoundary(
-                                  child: CustomPaint(
-                                    painter: OrbPainter(_clock, _motion),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  Positioned(
+                    left: at.right ? null : middle - room / 2,
+                    right: at.right ? middle - room / 2 : null,
+                    top: at.low ? null : middle - room / 2,
+                    bottom: at.low ? middle - room / 2 : null,
+                    width: room,
+                    height: room,
+                    child: _orb(context, move),
+                  ),
+                ],
               ),
             ),
           ),
@@ -304,59 +301,255 @@ class _YankiOrbState extends State<YankiOrb>
     );
   }
 
-  Widget _card() => Container(
-    padding: EdgeInsets.fromLTRB(116 * .46, 8, 8, 8),
-    decoration: _cardLook,
-    child: switch (AjanApprovals.instance.asking) {
-      final ask? => _ask(ask),
-      null => _words(),
-    },
-  );
+  Widget _orb(BuildContext context, Duration move) {
+    final sphere = GlassOrbPainter.sphereIn(YankiOrb._room);
+    return Center(
+      child: OverflowBox(
+        maxWidth: YankiOrb._room,
+        maxHeight: YankiOrb._room,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedScale(
+                  scale: _down
+                      ? .94
+                      : _hover
+                      ? 1.04
+                      : 1,
+                  duration: move == Duration.zero
+                      ? move
+                      : const Duration(milliseconds: 180),
+                  curve: Curves.easeOut,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      painter: GlassOrbPainter(
+                        _clock,
+                        _motion,
+                        pixel: 1 / MediaQuery.devicePixelRatioOf(context),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Semantics(
+              button: true,
+              label: l('Yankı: {0}', [moodWord(ajan)]),
+              hint: ajan.settings.on
+                  ? (ajan.voice.active
+                        ? l('Konuşmayı bitir')
+                        : l('Konuşmayı başlat'))
+                  : l('Tam ekran'),
+              excludeSemantics: true,
+              onTap: _talk,
+              child: FocusableActionDetector(
+                focusNode: _focus,
+                mouseCursor: SystemMouseCursors.click,
+                onShowFocusHighlight: (v) => setState(() => _ring = v),
+                actions: {
+                  ActivateIntent: CallbackAction<ActivateIntent>(
+                    onInvoke: (_) {
+                      _talk();
+                      return null;
+                    },
+                  ),
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (_) => setState(() => _down = true),
+                  onTapCancel: () => setState(() => _down = false),
+                  onTapUp: (_) => setState(() => _down = false),
+                  onTap: _tapped,
+                  child: Container(
+                    width: sphere + 6,
+                    height: sphere + 6,
+                    // Only with the keyboard on it.
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: _ring
+                          ? Border.all(color: const Color(0xFFBFEFFF), width: 2)
+                          : null,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
-  static const _cardLook = BoxDecoration(
-    borderRadius: BorderRadius.all(Radius.circular(22)),
-    gradient: LinearGradient(
-      begin: Alignment.topLeft,
-      end: Alignment.bottomRight,
-      colors: [Color(0xE60A1A3E), Color(0xE6050C22)],
-    ),
-    border: Border.fromBorderSide(BorderSide(color: Color(0x333CDCFF))),
-    boxShadow: [
-      BoxShadow(color: Color(0x66000000), blurRadius: 18, offset: Offset(0, 6)),
+  /// What the capsule holds, laid out at its full width and shown through
+  /// it as it opens: the words do not wrap again on the way.
+  Widget _inside(OrbCorner at, AjanApprovalAsk? ask, bool open) {
+    const past = YankiOrb._capsule + 6;
+    final full = _shape(at, true, ask != null).size;
+    return OverflowBox(
+      alignment: Alignment(at.right ? 1 : -1, at.low ? 1 : -1),
+      minWidth: full.width,
+      maxWidth: full.width,
+      minHeight: full.height,
+      maxHeight: full.height,
+      child: IgnorePointer(
+        ignoring: !open,
+        child: ExcludeSemantics(
+          excluding: !open,
+          child: AnimatedOpacity(
+            opacity: open ? 1 : 0,
+            duration: _still
+                ? Duration.zero
+                : Duration(milliseconds: open ? 320 : 140),
+            curve: open ? const Interval(.35, 1) : Curves.linear,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                at.right ? 20 : past,
+                10,
+                at.right ? past : 14,
+                10,
+              ),
+              child: ask == null ? _words() : _ask(ask),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Color get _tone => switch (moodOf(ajan)) {
+    AjanMood.idle => const Color(0xFF8FB4E6),
+    AjanMood.listening => const Color(0xFF5FE3FF),
+    AjanMood.speaking => const Color(0xFFA9B8FF),
+    AjanMood.working => const Color(0xFFFFC56B),
+  };
+
+  Widget _words() => Row(
+    children: [
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Row(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 300),
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: ajan.voice.error == null
+                        ? _tone
+                        : const Color(0xFFFF8A8A),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '${YankiName.current} · ${moodWord(ajan)}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: Color(0xFF9DB2CE),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 3),
+            // As it is said, its end is what is being said: the lines
+            // before go up and out of sight.
+            ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: (r) => ui.Gradient.linear(
+                r.topLeft,
+                r.bottomLeft,
+                [
+                  _line.length > 72
+                      ? const Color(0x55000000)
+                      : const Color(0xFF000000),
+                  const Color(0xFF000000),
+                ],
+                const [0, .5],
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 36),
+                child: SingleChildScrollView(
+                  reverse: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  child: Text(
+                    _line,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 18 / 13,
+                      color: Color(0xFFF1F6FD),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(width: 6),
+      _tools(),
     ],
   );
 
-  /// An ask in the orb's card: what is to be done, and its three answers.
+  /// Shown to the mouse over it, and to the keyboard inside it. Hidden,
+  /// they take no clicks: a click there reaches the capsule.
+  Widget _tools() {
+    final shown = _hover || _ring;
+    return IgnorePointer(
+      ignoring: !shown,
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 160),
+        opacity: shown ? 1 : 0,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            _icon(Icons.open_in_full_rounded, l('Tam ekran'), widget.onFull),
+            _icon(
+              Icons.close_rounded,
+              l('Gizle (dinlemeye devam)'),
+              widget.onClose,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// An ask in the capsule: what is to be done, and its three answers.
   /// "Evet" said aloud answers it too.
   Widget _ask(AjanApprovalAsk ask) {
     final a = AjanApprovals.instance;
-    Widget button(
-      String text,
-      VoidCallback onTap, {
-      bool main = false,
-    }) => Padding(
-      padding: const EdgeInsets.only(right: 6),
-      child: SizedBox(
-        height: 26,
-        child: main
-            ? FilledButton(
-                onPressed: onTap,
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  textStyle: const TextStyle(fontFamily: 'Inter', fontSize: 12),
-                ),
-                child: Text(text),
-              )
-            : OutlinedButton(
-                onPressed: onTap,
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  textStyle: const TextStyle(fontFamily: 'Inter', fontSize: 12),
-                ),
-                child: Text(text),
+    Widget button(String text, VoidCallback onTap, {bool main = false}) =>
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: TextButton(
+            onPressed: onTap,
+            style: TextButton.styleFrom(
+              minimumSize: const Size(0, 30),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              backgroundColor: main
+                  ? const Color(0xFF3D8BFF)
+                  : const Color(0x1FFFFFFF),
+              foregroundColor: const Color(0xFFFFFFFF),
+              textStyle: const TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 12.5,
+                fontWeight: FontWeight.w500,
               ),
-      ),
-    );
+            ),
+            child: Text(text),
+          ),
+        );
     return Semantics(
       container: true,
       liveRegion: true,
@@ -369,127 +562,107 @@ class _YankiOrbState extends State<YankiOrb>
             ask.title,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
           ),
+          const SizedBox(height: 3),
           // Whom and what: a yes to "SMS gönder" alone says neither.
           Tooltip(
             message: ask.detail,
             child: Text(
               ask.detail.replaceAll('\n', ' · '),
-              maxLines: 1,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11.5),
+              style: const TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: Color(0xFFCBD9EA),
+              ),
             ),
           ),
+          const SizedBox(height: 4),
           Text(
             ajan.settings.onlyMe
                 ? l('“Evet, onaylıyorum” deyin.')
                 : l('“Evet” deyin ya da seçin.'),
             maxLines: 1,
-            style: const TextStyle(fontSize: 11, color: Color(0xFF8FB4D8)),
+            style: const TextStyle(fontSize: 11.5, color: Color(0xFF9DB2CE)),
           ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              button(l('Onayla'), () => a.approve(ask), main: true),
-              if (ask.canAllowAlways)
-                button(l('Hep izin ver'), () => unawaited(a.allowAlways(ask))),
-              button(l('Vazgeç'), () => a.cancel(ask)),
-            ],
+          const SizedBox(height: 8),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Row(
+              children: [
+                button(l('Onayla'), () => a.approve(ask), main: true),
+                if (ask.canAllowAlways)
+                  button(
+                    l('Hep izin ver'),
+                    () => unawaited(a.allowAlways(ask)),
+                  ),
+                button(l('Vazgeç'), () => a.cancel(ask)),
+              ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _words() => Row(
-    children: [
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 250),
-              child: Text(
-                upper(moodWord(ajan)),
-                key: ValueKey(moodWord(ajan)),
-                style: const TextStyle(
-                  fontFamily: 'JetBrainsMono',
-                  fontSize: 10,
-                  letterSpacing: 2,
-                  fontWeight: FontWeight.w500,
-                  color: Color(0xFF3CDCFF),
-                ),
-              ),
-            ),
-            const SizedBox(height: 5),
-            AnimatedSwitcher(
-              duration: const Duration(milliseconds: 300),
-              transitionBuilder: (child, a) => FadeTransition(
-                opacity: a,
-                child: SlideTransition(
-                  position: Tween(
-                    begin: const Offset(0, .2),
-                    end: Offset.zero,
-                  ).animate(a),
-                  child: child,
-                ),
-              ),
-              child: Text(
-                _line,
-                key: ValueKey(
-                  _line.length > 40 ? _line.substring(0, 40) : _line,
-                ),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  height: 1.35,
-                  fontWeight: FontWeight.w400,
-                  color: Color(0xFFDCEBFA),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-      // Hidden, they take no clicks: a click there reaches the card.
-      IgnorePointer(
-        ignoring: !(_hover || _focused),
-        child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 200),
-          opacity: _hover || _focused ? 1 : 0,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              _icon(Icons.open_in_full_rounded, l('Tam ekran'), widget.onFull),
-              _icon(
-                Icons.close_rounded,
-                l('Gizle (dinlemeye devam)'),
-                widget.onClose,
-              ),
-            ],
-          ),
-        ),
-      ),
-    ],
-  );
-
   Widget _icon(IconData icon, String tip, VoidCallback onTap) => Tooltip(
     message: tip,
     child: InkResponse(
       onTap: onTap,
-      radius: 16,
+      radius: 15,
       child: Padding(
         padding: const EdgeInsets.all(5),
-        child: Icon(icon, size: 16, color: const Color(0xFF8DB4D6)),
+        child: Icon(icon, size: 17, color: const Color(0xFFB9CBE2)),
       ),
     ),
   );
 }
 
-/// For tests: the orb's painter without a window.
-@visibleForTesting
-CustomPainter orbPainter(ValueListenable<double> clock, AjanMotion m) =>
-    OrbPainter(clock, m);
+/// The dark glass the words are on; closed, nothing is left of it but the
+/// orb.
+class _Capsule extends StatelessWidget {
+  const _Capsule({
+    required this.open,
+    required this.tall,
+    required this.duration,
+    required this.child,
+  });
+  final bool open, tall;
+  final Duration duration;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => AnimatedOpacity(
+    opacity: open ? 1 : 0,
+    duration: duration,
+    curve: open ? const Interval(0, .4) : const Interval(.45, 1),
+    child: AnimatedContainer(
+      duration: duration,
+      curve: Curves.easeOutCubic,
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(tall ? 30 : YankiOrb._capsule / 2),
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xF21B2536), Color(0xF20E1522)],
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x59000000),
+            blurRadius: 14,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(tall ? 30 : YankiOrb._capsule / 2),
+        border: Border.all(color: const Color(0x26FFFFFF)),
+      ),
+      child: child,
+    ),
+  );
+}

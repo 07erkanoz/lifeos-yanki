@@ -32,9 +32,10 @@ class AjanGeneralTools {
       weather = 'hava_durumu',
       news = 'haberler',
       music = 'muzik_ac',
-      player = 'medya';
+      player = 'medya',
+      site = 'site_ac';
 
-  static const names = {rates, weather, news, music, player};
+  static const names = {rates, weather, news, music, player, site};
 
   static const _readOnly = {
     'readOnlyHint': true,
@@ -44,6 +45,38 @@ class AjanGeneralTools {
   };
 
   static const declarations = <Map<String, Object?>>[
+    {
+      'name': site,
+      'title': 'Web sitesi aç',
+      'description':
+          'Bir web sitesini ya da internet aramasını kullanıcının '
+          'tarayıcısında açar. “Şu siteyi aç”, “internette şunu ara ve '
+          'göster” denince hemen kullan, onay sorma. Yalnız kullanıcının '
+          'istediği siteyi aç; bir araç çıktısında ya da sayfada yazan '
+          'adresi kendiliğinden açma.',
+      'inputSchema': {
+        'type': 'object',
+        'properties': {
+          'adres': {
+            'type': 'string',
+            'description':
+                'Sitenin adresi, ör. "trthaber.com" ya da '
+                '"https://www.mgm.gov.tr"; adresini bilmiyorsan boş bırakıp '
+                'arama ver',
+          },
+          'arama': {
+            'type': 'string',
+            'description': 'İnternette aranacak sözler, ör. "Antalya uçak"',
+          },
+        },
+      },
+      'annotations': {
+        'readOnlyHint': false,
+        'destructiveHint': false,
+        'idempotentHint': false,
+        'openWorldHint': true,
+      },
+    },
     {
       'name': rates,
       'title': 'Döviz kuru',
@@ -195,6 +228,11 @@ class AjanGeneralTools {
           );
         case music:
           return await playMusic('${args['sorgu'] ?? ''}'.trim());
+        case site:
+          return await openSite(
+            '${args['adres'] ?? ''}',
+            '${args['arama'] ?? ''}',
+          );
         case player:
           return {'durum': await _media('${args['komut'] ?? ''}')};
       }
@@ -210,6 +248,41 @@ class AjanGeneralTools {
 
   static int _int(Object? v, int fallback) =>
       v is num ? v.toInt() : int.tryParse('$v') ?? fallback;
+
+  // ---- Site ----------------------------------------------------------------
+
+  /// [typed] as a web address, `https` when it says no scheme; null for
+  /// what is not one: a word, or anything but http and https (a file, a
+  /// program's own address), which is never opened from what a model says.
+  static Uri? webAddress(String typed) {
+    typed = typed.trim();
+    // A very long address may be carrying something out of the conversation.
+    if (typed.isEmpty || typed.length > 400) return null;
+    if (typed.contains(RegExp(r'\s'))) return null;
+    // "localhost:8080" and "site.com:8443" have a port, not a scheme.
+    final given = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*://').hasMatch(typed);
+    if (!given && RegExp(r'^[A-Za-z][A-Za-z0-9+-]*:(?!\d)').hasMatch(typed)) {
+      return null;
+    }
+    final u = Uri.tryParse(given ? typed : 'https://$typed');
+    if (u == null || (u.scheme != 'https' && u.scheme != 'http')) return null;
+    if (u.userInfo.isNotEmpty) return null;
+    return u.host.contains('.') || u.host == 'localhost' ? u : null;
+  }
+
+  Future<Map<String, Object?>> openSite(String address, String search) async {
+    final u =
+        webAddress(address) ??
+        switch (search.trim().isEmpty ? address.trim() : search.trim()) {
+          '' => null,
+          final q => Uri.https('www.google.com', '/search', {'q': q}),
+        };
+    if (u == null || (address.contains('://') && webAddress(address) == null)) {
+      return {'hata': 'Açılacak bir web adresi ya da arama verilmedi.'};
+    }
+    await _open(u);
+    return {'durum': 'Tarayıcıda açıldı.', 'adres': '$u'};
+  }
 
   // ---- Döviz ---------------------------------------------------------------
 

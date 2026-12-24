@@ -22,6 +22,8 @@ typedef _VoidC = Void Function(Pointer<Void>);
 typedef _VoidD = void Function(Pointer<Void>);
 typedef _LogC = Void Function(Int32);
 typedef _LogD = void Function(int);
+typedef _FindC = Int32 Function(Pointer<Void>, Pointer<Utf8>);
+typedef _FindD = int Function(Pointer<Void>, Pointer<Utf8>);
 typedef _WordsC = Void Function(Pointer<Void>, Int32);
 typedef _WordsD = void Function(Pointer<Void>, int);
 
@@ -32,6 +34,7 @@ class Vosk {
   final _StrC _result, _partial;
   final _VoidD _reset, _recFree, _modelFree;
   final _WordsD _words;
+  final _FindD _find;
 
   Vosk._(DynamicLibrary k)
     : _modelNew = k.lookupFunction<_ModelNewC, _ModelNewC>('vosk_model_new'),
@@ -46,7 +49,8 @@ class Vosk {
       _reset = k.lookupFunction<_VoidC, _VoidD>('vosk_recognizer_reset'),
       _recFree = k.lookupFunction<_VoidC, _VoidD>('vosk_recognizer_free'),
       _modelFree = k.lookupFunction<_VoidC, _VoidD>('vosk_model_free'),
-      _words = k.lookupFunction<_WordsC, _WordsD>('vosk_recognizer_set_words') {
+      _words = k.lookupFunction<_WordsC, _WordsD>('vosk_recognizer_set_words'),
+      _find = k.lookupFunction<_FindC, _FindD>('vosk_model_find_word') {
     k.lookupFunction<_LogC, _LogD>('vosk_set_log_level')(-1);
   }
 
@@ -87,6 +91,16 @@ class Vosk {
   }
 
   void freeModel(Pointer<Void> m) => _modelFree(m);
+
+  /// Whether [word] is in the model: one that is not is never heard.
+  bool knows(Pointer<Void> model, String word) {
+    final w = word.toNativeUtf8();
+    try {
+      return _find(model, w) >= 0;
+    } finally {
+      malloc.free(w);
+    }
+  }
 
   /// A recogniser that knows only [phrases] (and "[unk]").
   VoskRecognizer recognizer(
@@ -202,6 +216,9 @@ const voskThresholds = {'dusuk': .92, 'orta': .82, 'yuksek': .68};
 /// The trigger: the utterance ended, what was heard is exactly the phrase
 /// (no word before or after), every word passes [threshold], and its words
 /// took ≤ 2.5 s. A sentence on TV with the word in it does not.
+///
+/// [leads]: a sentence that begins with the phrase wakes too ("Merhaba
+/// Yankı, bugün…" in one breath), for when the voice is checked as well.
 bool isWakePhrase(
   String heard,
   bool ended,
@@ -209,14 +226,18 @@ bool isWakePhrase(
   double voiced = 0,
   List<(String, double)> confidence = const [],
   double threshold = .82,
+  bool leads = false,
 }) {
-  if (!ended || voiced > 2.5) return false;
+  if (!ended) return false;
   final m = heard
       .trim()
       .split(RegExp(r'\s+'))
       .where((k) => k.isNotEmpty)
       .join(' ');
-  if (m != phrase.trim()) return false;
-  if (confidence.isEmpty) return false;
-  return confidence.every((k) => k.$2 >= threshold);
+  final wanted = phrase.trim(), words = wanted.split(' ').length;
+  final alone = m == wanted;
+  if (!alone && !(leads && m.startsWith('$wanted '))) return false;
+  if (alone && voiced > 2.5) return false;
+  if (confidence.length < words) return false;
+  return confidence.take(words).every((k) => k.$2 >= threshold);
 }

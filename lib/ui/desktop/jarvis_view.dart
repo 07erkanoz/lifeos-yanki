@@ -14,7 +14,7 @@ import '../../services/voice/live_conversation.dart';
 import 'ajan_skins.dart';
 import 'ajan_theme.dart';
 import 'mcp_strip.dart';
-import 'yanki_figures.dart';
+import 'yanki_glass.dart';
 
 export 'ajan_theme.dart' show liveStateLabel;
 
@@ -429,7 +429,7 @@ class _JarvisViewState extends State<JarvisView>
       _Mood.idle => (const Color(0x0FFFFFFF), _K.muted, _K.faint, l('Hazır')),
     };
     final voiceName = identical(ajan.voice, ajan.codex)
-        ? ajan.settings.codexVoice
+        ? ''
         : ajan.settings.voice;
     final voiceText = voiceOn
         ? l('Ses: {0}', [
@@ -453,7 +453,13 @@ class _JarvisViewState extends State<JarvisView>
             width: 34,
             height: 34,
             child: RepaintBoundary(
-              child: CustomPaint(painter: OrbPainter(_clock, _motion)),
+              child: CustomPaint(
+                painter: GlassOrbPainter(
+                  _clock,
+                  _motion,
+                  pixel: 1 / MediaQuery.devicePixelRatioOf(context),
+                ),
+              ),
             ),
           ),
           const SizedBox(width: 14),
@@ -929,7 +935,8 @@ class _JarvisViewState extends State<JarvisView>
                       const SizedBox(width: 10),
                       button(
                         l('Hep izin ver'),
-                        () => unawaited(AjanApprovals.instance.allowAlways(ask)),
+                        () =>
+                            unawaited(AjanApprovals.instance.allowAlways(ask)),
                         main: false,
                       ),
                     ],

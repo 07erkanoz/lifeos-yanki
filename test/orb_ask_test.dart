@@ -59,7 +59,6 @@ void main() {
       });
     }
     await tester.tap(find.text('Onayla'));
-    // A double tap on the orb opens the full screen: a tap waits for it.
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
     expect(answer, isTrue);
