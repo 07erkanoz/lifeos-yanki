@@ -39,6 +39,9 @@ class SpeechGate {
   int _keptBytes = 0;
   bool _hearing = false;
 
+  /// Someone is speaking now.
+  bool get hearing => _hearing;
+
   int get _keepBytes => keep.inMilliseconds * LiveSession.inputRate * 2 ~/ 1000;
 
   /// Takes one piece of the microphone; returns what was kept, oldest

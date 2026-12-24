@@ -431,6 +431,8 @@ class FolioAjan extends ChangeNotifier {
     YankiName.current = s.name.isEmpty ? YankiName.own : s.name;
     VoicePrint.instance.strictness = SpeakerStrictness.of(s.strictness);
     McpClient.everyChange = s.askAll;
+    gemini.speaker.gain = s.gain;
+    codex.gain = s.gain;
     gemini
       ..headphones = s.headphones
       ..voice = s.voice

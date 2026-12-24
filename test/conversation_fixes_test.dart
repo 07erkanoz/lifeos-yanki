@@ -75,7 +75,10 @@ class _Session extends LiveSession {
     List<String> words = const [],
     bool plain = false,
     bool compress = true,
+    String? resume,
   }) async {}
+  @override
+  void pauseAudio() {}
   @override
   void sendAudio(Uint8List pcm) => sent++;
   @override

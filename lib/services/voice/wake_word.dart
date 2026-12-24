@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ffi' show Pointer, Void;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:archive/archive_io.dart';
@@ -14,6 +15,7 @@ import '../platform/app_directories.dart';
 
 import 'live_audio.dart';
 import 'mic_watch.dart';
+import 'sound_alike.dart';
 import 'voice_print.dart';
 import 'vosk.dart';
 
@@ -28,10 +30,15 @@ const _rate = 16000;
 
 enum WakeState { off, preparing, listening, paused, unsupported, failed }
 
-/// "Ajan açıl": heard on this computer by Vosk, nothing leaves it. The
-/// small Turkish model (~37 MB) comes down once, the first time it is
-/// turned on. While Folio Ajan talks the conversation has the microphone:
-/// [pause] / [resume]. AvukatOS Asistan's way, which worked well.
+/// "Merhaba Yankı", or the name alone: heard on this computer by Vosk,
+/// nothing leaves it. The small Turkish model (~37 MB) comes down once, the
+/// first time it is turned on. While Yankı talks the conversation has the
+/// microphone: [pause] / [start].
+///
+/// What is wanted of it (on, lent to a conversation, called by which name)
+/// is only written down; one [_settle] at a time brings it about. Until
+/// 0.3.2 a stop and a start could run into each other (a new name, the
+/// setting turned off and on), and Yankı stayed deaf.
 class WakeWord {
   WakeWord._();
   static final WakeWord instance = WakeWord._();
@@ -45,14 +52,25 @@ class WakeWord {
   /// What the person calls Yankı, as the model writes words (lower case).
   String _name = 'yankı';
 
-  /// The phrases that wake it.
-  List<String> phrases = phrasesFor('yankı');
+  /// What wakes it: the phrase, whether it is the name [alone], and
+  /// whether it only sounds like the name ([near]).
+  List<({String text, bool alone, bool near})> _ways = const [];
 
+  /// The name alone wakes too; it is said by itself, so the pause after it
+  /// tells it from a sentence.
   static List<String> phrasesFor(String name) => [
     'merhaba $name',
     'hey $name',
     '$name açıl',
+    name,
   ];
+
+  /// How surely the name alone is to be heard when no voice is checked.
+  static const _aloneAtLeast = .9;
+
+  /// A name heard through words that only sound like it is heard less
+  /// surely; "merhaba" or "açıl" beside it makes up for that.
+  static const _nearAtLeast = .6;
 
   /// [name] as Vosk's words are written: Turkish lower case, letters only.
   static String wordsOf(String name) => name
@@ -66,19 +84,13 @@ class WakeWord {
       .trim()
       .replaceAll(RegExp(r'\s+'), ' ');
 
-  /// Yankı is called [name] from now on: listened for at once.
+  /// Yankı is called [name] from now on: listened for at once, beside its
+  /// own name.
   set name(String name) {
     final words = wordsOf(name);
     if (words.isEmpty || words == _name) return;
     _name = words;
-    phrases = phrasesFor(words);
-    if (_recognizer == null) return;
-    // Made again with the new words by the next start.
-    unawaited(() async {
-      final wanted = _wanted;
-      await stop();
-      if (wanted) await start();
-    }());
+    if (_wanted) unawaited(_settled());
   }
 
   /// Which words of [name] the model on this computer does not know, so
@@ -99,6 +111,15 @@ class WakeWord {
     } finally {
       if (own == null) v.freeModel(m);
     }
+  }
+
+  static const _own = 'yankı';
+
+  /// Known words that sound like [name]; none, and it cannot be heard.
+  Future<List<String>> soundsLike(String name) async {
+    final path = '${(await _dir()).path}${Platform.pathSeparator}$_model';
+    final whole = wordsOf(name).replaceAll(' ', '');
+    return Isolate.run(() => SoundAlike.of(whole, SoundAlike.wordsIn(path)));
   }
 
   double threshold = voskThresholds['orta']!;
@@ -154,9 +175,11 @@ class WakeWord {
   late final _watch = MicWatch(_reopen);
 
   Future<void> _reopen() async {
-    if (!_wanted || state.value == WakeState.paused) return;
+    if (!_wanted || _paused || _lent) return;
     unawaited(_log('mikrofon yeniden açılıyor'));
-    await _closeMicrophone();
+    _turns = _turns.then((_) async {
+      if (!_paused && !_lent) await _closeMicrophone();
+    });
     await start();
   }
 
@@ -236,71 +259,145 @@ class WakeWord {
     } catch (_) {}
   });
 
-  /// Starts listening (the model downloaded if it is not here yet).
-  Future<void> start() async {
+  /// The conversation, or the teaching of a voice, has the microphone.
+  bool _paused = false, _lent = false;
+
+  /// The name [_recognizer] was made for.
+  String _madeFor = '';
+
+  bool get listening => _in != null;
+
+  Future<void> _turns = Future.value();
+
+  Future<void> _settled() => _turns = _turns.then((_) => _settle());
+
+  /// Starts listening (the model downloaded if it is not here yet), or
+  /// takes the microphone back after a conversation.
+  Future<void> start() {
     _wanted = true;
+    _paused = false;
     if (!keepHeard) unawaited(_forgetHeard());
-    if (_recognizer != null) return resume();
-    if (state.value == WakeState.preparing) return;
+    if (_in != null && _madeFor == _name) return Future.value();
+    return _settled();
+  }
+
+  Future<void> stop() {
+    _wanted = false;
+    return _settled();
+  }
+
+  /// A conversation takes the microphone: listening stops.
+  Future<void> pause() {
+    _paused = true;
+    return _letGo();
+  }
+
+  /// The microphone lent (a voice being taught, Settings) and given back.
+  Future<void> lend() {
+    _lent = true;
+    return _letGo();
+  }
+
+  Future<void> giveBack() {
+    _lent = false;
+    return _settled();
+  }
+
+  Future<void> _letGo() {
+    // Also between two tries: a retry must not take the microphone from
+    // the conversation.
+    _watch.stop();
+    final done = _settled();
+    // The model may still be coming down: it opens no microphone after.
+    return state.value == WakeState.preparing ? Future.value() : done;
+  }
+
+  Future<void> _settle() async {
+    try {
+      if (!_wanted) {
+        _watch.stop();
+        await _closeMicrophone();
+        _recognizer?.close();
+        _recognizer = null;
+        if (_modelPtr != null) Vosk.load()?.freeModel(_modelPtr!);
+        _modelPtr = null;
+        state.value = WakeState.off;
+        return;
+      }
+      if (_paused || _lent) {
+        _watch.stop();
+        await _closeMicrophone();
+        state.value = WakeState.paused;
+        return;
+      }
+      if (_recognizer != null && _madeFor != _name) {
+        await _closeMicrophone();
+        _recognizer!.close();
+        _recognizer = null;
+      }
+      if (_recognizer == null && !await _prepare()) return;
+      // Asked for otherwise while the model came down: the next turn's.
+      if (!_wanted || _paused || _lent || _madeFor != _name) return;
+      if (_in == null) await _openMicrophone();
+    } catch (e) {
+      state.value = WakeState.failed;
+      message.value = '$e';
+      unawaited(_log('başlamadı: $e'));
+      // The model could not come down (no network yet at login).
+      if (_wanted && !_paused) _watch.failed();
+    }
+  }
+
+  /// The recogniser for Yankı's names; false where there is none.
+  Future<bool> _prepare() async {
     final v = Vosk.load();
     if (v == null) {
       state.value = WakeState.unsupported;
       message.value = l(
         'Bu derlemede sesle açma yok (Vosk kitaplığı bulunamadı)',
       );
-      return;
+      return false;
     }
     state.value = WakeState.preparing;
+    final path = await _modelPath();
+    if (!_wanted) return false;
+    final m = _modelPtr ??= v.model(path);
+    final name = _name;
+    final called = <String>{_own, ...await _calledAs(v, m, name)};
+    _ways = [
+      for (final n in called)
+        for (final f in phrasesFor(n))
+          (text: f, alone: f == n, near: n != _own && n != name),
+    ];
+    final own = {for (final w in _ways) ...w.text.split(' ')};
+    _recognizer = v.recognizer(m, [
+      ...{for (final w in _ways) w.text},
+      ...voskDecoys.where((k) => !own.contains(k)),
+    ]);
+    _madeFor = name;
+    message.value = '';
+    return true;
+  }
+
+  /// [name] in words the model knows: itself, or those that sound like it.
+  Future<List<String>> _calledAs(
+    Vosk v,
+    Pointer<Void> model,
+    String name,
+  ) async {
+    final words = name.split(' ');
+    if (words.every((w) => v.knows(model, w))) return [name];
     try {
-      final path = await _modelPath();
-      if (!_wanted) return;
-      final m = v.model(path);
-      _modelPtr = m;
-      final own = {for (final f in phrases) ...f.split(' ')};
-      _recognizer = v.recognizer(m, [
-        ...phrases,
-        ...voskDecoys.where((k) => !own.contains(k)),
-      ]);
-      message.value = '';
-      await resume();
+      final near = await soundsLike(name);
+      unawaited(_log('"$name" şöyle dinlenecek: ${near.join(' / ')}'));
+      return near;
     } catch (e) {
-      state.value = WakeState.failed;
-      message.value = '$e';
-      unawaited(_log('başlamadı: $e'));
-      // The model could not come down (no network yet at login).
-      if (_wanted) _watch.failed();
+      unawaited(_log('"$name" için benzer söz bulunamadı: $e'));
+      return const [];
     }
   }
 
-  Future<void> stop() async {
-    _wanted = false;
-    _watch.stop();
-    await _closeMicrophone();
-    _recognizer?.close();
-    _recognizer = null;
-    if (_modelPtr != null) Vosk.load()?.freeModel(_modelPtr!);
-    _modelPtr = null;
-    state.value = WakeState.off;
-  }
-
-  /// A conversation takes the microphone: listening stops.
-  Future<void> pause() async {
-    // Also between two tries: a retry must not take the microphone from
-    // the conversation.
-    _watch.stop();
-    if (_in == null) {
-      if (_wanted && state.value == WakeState.failed) {
-        state.value = WakeState.paused;
-      }
-      return;
-    }
-    await _closeMicrophone();
-    state.value = WakeState.paused;
-  }
-
-  /// The conversation is over: back to listening.
-  Future<void> resume() async {
-    if (!_wanted || _recognizer == null || _in != null) return;
+  Future<void> _openMicrophone() async {
     _recognizer!.reset();
     _pieces = 0;
     try {
@@ -326,6 +423,7 @@ class WakeWord {
         }
       });
     } catch (e) {
+      await _closeMicrophone();
       state.value = WakeState.failed;
       message.value = l('Mikrofon açılamadı: {0}', [e]);
       unawaited(_log('mikrofon açılamadı: $e'));
@@ -333,8 +431,21 @@ class WakeWord {
     }
   }
 
+  /// Looked at every few seconds while no conversation is on ([main]): the
+  /// microphone is to be here. One left behind is taken back, and said so.
+  void keep() {
+    if (!_wanted || _lent || _in != null) return;
+    if (state.value != WakeState.paused && state.value != WakeState.off) {
+      return; // on its way, or [_watch] tries again
+    }
+    if (DateTime.now().difference(_lastWake).inSeconds < 10) return;
+    unawaited(_log('mikrofon boşta kalmış, geri alınıyor'));
+    unawaited(start());
+  }
+
   Future<void> _closeMicrophone() async {
     final sub = _in;
+    if (sub == null) return;
     _in = null;
     try {
       final recorder = Recorder.instance;
@@ -343,7 +454,9 @@ class WakeWord {
         recorder.deinit();
       }
     } catch (_) {}
-    await sub?.cancel();
+    try {
+      await sub.cancel().timeout(const Duration(seconds: 1));
+    } catch (_) {}
   }
 
   void _piece(Uint8List pcm) {
@@ -352,18 +465,27 @@ class WakeWord {
     if (_pieces++ == 0) message.value = '';
     _watch.piece();
     _recent.addPcm(pcm);
-    final (heard, ended, confidence, span) = r.feed(pcm);
-    final wake = phrases.any(
-      (f) => isWakePhrase(
+    final (heard, ended, confidence, span, spoken) = r.feed(pcm);
+    final wake = _ways.any((w) {
+      // A common word that only sounds like the name is not enough by
+      // itself, unless the voice is asked about too.
+      if (w.alone && w.near && !onlyMe) return false;
+      return isWakePhrase(
         heard,
         ended,
-        f,
-        voiced: span,
+        w.text,
+        voiced: spoken,
         confidence: confidence,
-        threshold: threshold,
-        leads: onlyMe,
-      ),
-    );
+        threshold: w.alone && !onlyMe
+            ? math.max(threshold, _aloneAtLeast)
+            : w.near && !w.alone
+            ? math.min(threshold, _nearAtLeast)
+            : threshold,
+        // "Yankı, hava nasıl?" wakes; "Deniz geldi mi?" is about a Deniz.
+        leads: onlyMe && (!w.alone || w.text == _own),
+        checked: onlyMe,
+      );
+    });
     if (ended && heard.trim().isNotEmpty) {
       final c = confidence
           .map((k) => '${k.$1} ${k.$2.toStringAsFixed(2)}')

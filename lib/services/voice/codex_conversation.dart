@@ -212,7 +212,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
             '“${YankiName.current}, LifeOS’s voice assistant”. Always speak English, politely and briefly. '
             '${quick()} ${ajanDates(now)}'
       : 'Adın ${YankiName.current}: LifeOS’un, kullanıcının bilgisayarındaki sesli '
-            'yardımcısısın. Kendini asla ChatGPT, OpenAI, Codex, GPT ya da bir '
+            'yardımcısısın. ${YankiName.alsoOwn}Kendini asla ChatGPT, OpenAI, Codex, GPT ya da bir '
             'yapay zekâ modeli olarak tanıtma; kim olduğun sorulursa '
             '“${YankiName.current}, LifeOS’un sesli yardımcısı” de. Her zaman Türkçe konuş, kullanıcıya '
             '“siz” diye hitap et. ${quick()} ${ajanDates(now)}';
@@ -240,7 +240,7 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
           'personal data more than needed.';
     }
     return 'Adın ${YankiName.current}: LifeOS’un, kullanıcının bilgisayarındaki sesli '
-        'yardımcısısın; kendini ChatGPT, OpenAI ya da Codex olarak '
+        'yardımcısısın. ${YankiName.alsoOwn}Kendini ChatGPT, OpenAI ya da Codex olarak '
         'tanıtma. ${ajanDates(now)} Her zaman Türkçe konuş, kullanıcıya '
         '“siz” diye hitap et; kısa, doğal ve net cevap ver, biçimlendirme '
         'kullanma. Elindeki araçlarla cevapla; tahmin etme, bilmiyorsan '
@@ -472,7 +472,9 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         _events = events;
         events.onMessage = _event;
         pc.onTrack = (t) {
-          if (t.track.kind == 'audio') _out = t.track;
+          if (t.track.kind != 'audio') return;
+          _out = t.track;
+          unawaited(_loud());
         };
         pc.onConnectionState = (c) {
           trace?.call('${clock.elapsedMilliseconds} ms bağlantı: ${c.name}');
@@ -746,12 +748,18 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
         }, timeout: const Duration(seconds: 5));
       } catch (_) {}
     }
-    try {
-      await events?.close();
-      await _letGo(mic);
-      await pc?.close();
-    } catch (_) {}
-    await SpeakerGuard.instance.stopListening();
+    // Each let go of by itself: one that hangs or fails must not keep the
+    // microphone from the next conversation and the wake word.
+    for (final close in [
+      () async => events?.close(),
+      () => _letGo(mic),
+      () async => pc?.close(),
+      SpeakerGuard.instance.stopListening,
+    ]) {
+      try {
+        await close().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
     _verdict = null;
     _turnOpen = false;
     _turnAsk = null;
@@ -1200,6 +1208,24 @@ class CodexConversation extends ChangeNotifier implements AjanVoice {
 
   /// Whether the last turn was the person's, as [SpeakerGuard] says.
   Future<bool?>? _verdict;
+
+  /// How much louder than it comes the voice is played
+  /// ([VoiceSettings.gain]); a change is heard at once.
+  double get gain => _gain;
+  double _gain = 1;
+  set gain(double v) {
+    if (_gain == v) return;
+    _gain = v;
+    unawaited(_loud());
+  }
+
+  Future<void> _loud() async {
+    final out = _out;
+    if (out == null) return;
+    try {
+      await Helper.setVolume(_gain, out);
+    } catch (_) {}
+  }
 
   void _mute(bool on) {
     try {

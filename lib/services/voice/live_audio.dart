@@ -5,21 +5,53 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_recorder/flutter_recorder.dart';
 import 'package:flutter_soloud/flutter_soloud.dart';
 
+import 'echo_canceller.dart';
 import 'live_session.dart';
 
 /// The microphone for Live: 16-bit mono PCM at [LiveSession.inputRate], in
 /// the pieces the recorder gives (Live wants 20–40 ms each).
 ///
-/// On Linux the recorder cancels no echo: while Live speaks through the
-/// loudspeaker, [LiveConversation] sends nothing unless the lawyer said they
-/// wear headphones (or PipeWire's echo-cancel source is the default one).
+/// What the loudspeaker plays is taken out of it by PipeWire
+/// ([EchoCanceller]), so that the person may speak over Live. Where that
+/// does not start, the recorder's plain sound is used and [echoFree] is
+/// false: [LiveConversation] then sends nothing while Live speaks.
 class LiveMicrophone {
+  LiveMicrophone({EchoCanceller? canceller})
+    : _canceller = canceller ?? EchoCanceller();
+  final EchoCanceller _canceller;
   StreamSubscription<AudioDataContainer>? _in;
   final level = ValueNotifier<double>(0);
 
-  bool get on => _in != null;
+  bool get on => _in != null || _canceller.on;
+
+  /// Live's own voice is not in the sound.
+  bool get echoFree => _canceller.on;
+
+  /// Headphones: there is no echo to take out.
+  bool plain = false;
+
+  /// Counts the openings and closings: one overtaken opens nothing.
+  int _turn = 0;
 
   Future<void> open(void Function(Uint8List pcm) take) async {
+    if (on) return;
+    final mine = ++_turn;
+    if (!plain &&
+        await _canceller.open(
+          (pcm) {
+            level.value = pcmLevel(pcm);
+            take(pcm);
+          },
+          lost: () {
+            if (mine == _turn) unawaited(_openPlain(take).catchError((_) {}));
+          },
+        )) {
+      return;
+    }
+    if (mine == _turn) await _openPlain(take);
+  }
+
+  Future<void> _openPlain(void Function(Uint8List pcm) take) async {
     if (_in != null) return;
     final recorder = Recorder.instance;
     await recorder.init(
@@ -37,6 +69,8 @@ class LiveMicrophone {
   }
 
   Future<void> close() async {
+    _turn++;
+    await _canceller.close();
     final sub = _in;
     _in = null;
     // Recorder.instance is shared with the wake word, which takes the
@@ -100,8 +134,8 @@ class LiveSpeaker {
         format: BufferType.s16le,
         autoDispose: true,
       );
-      _ended = false;
-      _handle = soloud.play(_source!);
+      _ended = _ducked = false;
+      _handle = soloud.play(_source!, volume: _gain);
     }
     soloud.addAudioDataStream(_source!, pcm);
     level.value = pcmLevel(pcm);
@@ -114,6 +148,37 @@ class LiveSpeaker {
     );
     _closing?.cancel();
     _closing = Timer(_heardBy.difference(now) + _gap, _close);
+  }
+
+  bool _ducked = false;
+
+  /// How much louder than it comes the voice is played
+  /// ([VoiceSettings.gain]); a change is heard at once.
+  double get gain => _gain;
+  double _gain = 1;
+  set gain(double v) {
+    if (_gain == v) return;
+    _gain = v;
+    final h = _handle;
+    if (h == null || _ducked) return;
+    try {
+      SoLoud.instance.setVolume(h, v);
+    } catch (_) {}
+  }
+
+  /// Quieter while the person speaks over it, back when they were not
+  /// heard to say anything.
+  void duck(bool on) {
+    final h = _handle;
+    if (_ducked == on || h == null) return;
+    _ducked = on;
+    try {
+      SoLoud.instance.fadeVolume(
+        h,
+        on ? .2 * _gain : _gain,
+        Duration(milliseconds: on ? 60 : 300),
+      );
+    } catch (_) {}
   }
 
   /// The turn is over. Its stream closes by itself once heard; the next

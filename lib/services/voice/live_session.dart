@@ -10,9 +10,9 @@ import 'dart:typed_data';
 ///
 /// Taken from AvukatOS Asistan (`canli.dart`), where it has been used in the
 /// field. The lawyer's own Gemini key is sent in a header, never in the
-/// address. Live re-bills the whole context every turn and has no cache, so
-/// the conversation keeps each session short ([LiveConversation] opens a
-/// new one for each question).
+/// address. Live re-bills the whole context every turn and has no cache:
+/// one session is a whole conversation, its old turns let go of early
+/// ([_letGoAt]).
 class LiveSession {
   LiveSession(
     this.events, {
@@ -66,7 +66,17 @@ class LiveSession {
       DateTime.now().difference(_progress!) < const Duration(minutes: 3);
   DateTime? _progress;
 
-  /// The setup message, apart for the tests. [plain]: without what a model
+  /// The context a session may grow to, and what is left of it then, in
+  /// tokens. The rules and the tools alone are about ten thousand; a minute
+  /// of speech is fifteen hundred.
+  static const _letGoAt = 26000, _keeps = 16000;
+
+  /// What takes this session up again after its connection is gone; null
+  /// before Live has given it, or while it cannot be (at work).
+  String? handle;
+
+  /// The setup message, apart for the tests. [resume]: an earlier session's
+  /// [handle]. [plain]: without what a model
   /// may not know (the language, words to listen for). [compress]: old
   /// turns are let go of rather than the session ended for its length.
   static Map<String, Object?> setup({
@@ -81,6 +91,7 @@ class LiveSession {
     List<String> words = const [],
     bool plain = false,
     bool compress = true,
+    String? resume,
   }) => {
     'setup': {
       'model': 'models/$model',
@@ -130,7 +141,13 @@ class LiveSession {
       // Without it a session that was sent pictures ends after two minutes
       // (Google's list of limits, 24.12.2026): work on the screen was cut.
       if (compress && !plain)
-        'contextWindowCompression': {'slidingWindow': <String, Object?>{}},
+        'contextWindowCompression': {
+          'triggerTokens': _letGoAt,
+          'slidingWindow': {'targetTokens': _keeps},
+        },
+      // A connection lasts some ten minutes: the next goes on with it.
+      if (compress && !plain)
+        'sessionResumption': <String, Object?>{'handle': ?resume},
     },
   };
 
@@ -147,6 +164,7 @@ class LiveSession {
     List<String> words = const [],
     bool plain = false,
     bool compress = true,
+    String? resume,
   }) async {
     const patience = Duration(seconds: 20);
     final connecting = _connect(address, {'x-goog-api-key': key});
@@ -182,6 +200,7 @@ class LiveSession {
         words: words,
         plain: plain,
         compress: compress,
+        resume: resume,
       ),
     );
     try {
@@ -207,6 +226,12 @@ class LiveSession {
         'mimeType': 'audio/pcm;rate=$inputRate',
       },
     },
+  });
+
+  /// The microphone is shut for a while: what was heard so far is taken as
+  /// it is, not waited on. Sound sent again opens it.
+  void pauseAudio() => _send({
+    'realtimeInput': {'audioStreamEnd': true},
   });
 
   /// A picture for the model to look at (a screenshot), [mime] as it is.
@@ -259,6 +284,12 @@ class LiveSession {
       ]);
     }
     if (m['goAway'] != null) events.goingAway?.call();
+    final again = m['sessionResumptionUpdate'];
+    if (again is Map) {
+      handle = again['resumable'] == true && '${again['newHandle'] ?? ''}' != ''
+          ? '${again['newHandle']}'
+          : null;
+    }
     final usage = m['usageMetadata'];
     if (usage is Map) events.usage?.call(usage);
     final content = m['serverContent'];

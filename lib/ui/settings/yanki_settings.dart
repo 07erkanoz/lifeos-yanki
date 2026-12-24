@@ -185,14 +185,24 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
     if (!mounted) return;
     _name.text = YankiName.current;
     final missing = await WakeWord.instance.unknownWords(YankiName.current);
+    final near = missing == null || missing.isEmpty
+        ? const <String>[]
+        : await WakeWord.instance.soundsLike(YankiName.current);
     if (!mounted) return;
     setState(
       () => _nameSaid = missing == null
           ? null
           : missing.isEmpty
-          ? l('Artık “Merhaba {0}” diyerek çağırabilirsiniz.', [
+          ? l('Artık “{0}” ya da “Merhaba {0}” diyerek çağırabilirsiniz.', [
               YankiName.current,
             ])
+          : near.isNotEmpty
+          ? l(
+              '“{0}” ses tanımanın sözlüğünde yok; benzer seslerle '
+              'dinlenecek. Seslenince açılmazsa yaygın bir Türkçe ad deneyin. '
+              '“Yankı” her zaman geçerlidir.',
+              [YankiName.current],
+            )
           : l(
               '“{0}” sözcüğünü bu bilgisayardaki ses tanıma bilmiyor: bu adla '
               'kendini tanıtır ama seslenince açılmaz. Yaygın bir Türkçe ad '
@@ -406,7 +416,7 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                     'siz açana kadar dinlemez. Görünüm bölümünden açabilirsiniz.',
                   )
                 : l(
-                    '“Merhaba {0}”, “Hey {0}” ya da “{0} açıl” deyin. Bu '
+                    '“{0}”, “Merhaba {0}” ya da “{0} açıl” deyin. Bu '
                     'bilgisayarda tanınır, hiçbir şey dışarı gitmez.',
                     [YankiName.current],
                   ),
@@ -496,6 +506,20 @@ class _YankiSettingsPageState extends State<YankiSettingsPage> {
                 'siki': l('Sıkı'),
               }, (v) => _save(s.copyWith(strictness: v))),
             ),
+        ],
+      ),
+      SetCard(
+        title: l('Konuşması'),
+        children: [
+          SetRow(
+            l('Konuşma sesi'),
+            l('Yankı’nın sesi. Bilgisayarın ses düzeyini değiştirmez.'),
+            SetSegments(s.loudness, {
+              'normal': l('Normal'),
+              'yuksek': l('Yüksek'),
+              'cok': l('Çok yüksek'),
+            }, (v) => _save(s.copyWith(loudness: v))),
+          ),
         ],
       ),
       SetCard(

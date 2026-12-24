@@ -209,6 +209,8 @@ class McpClient {
         );
         final link = _Link(p);
         _running.add(p);
+        // Written to a server that has just ended: its end is told below.
+        p.stdin.done.ignore();
         final err = StringBuffer();
         p.stderr.transform(utf8.decoder).listen((s) {
           if (err.length < 4000) err.write(s);
@@ -548,6 +550,17 @@ class McpClient {
       return (t.length, t.isEmpty ? c.lastError : null);
     } finally {
       c.close();
+    }
+  }
+
+  /// Not of the conversations any more (turned off in the settings): a
+  /// change still running is let finish, and its server ends with it.
+  void leave() {
+    final link = _link;
+    if (link != null && link.waiting.values.any((w) => w.$2)) {
+      _link = null;
+    } else {
+      close();
     }
   }
 

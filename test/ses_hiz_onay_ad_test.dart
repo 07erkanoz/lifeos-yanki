@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lifeos_yanki/services/mcp/mcp_client.dart';
 import 'package:lifeos_yanki/services/mcp/mcp_servers.dart';
+import 'package:lifeos_yanki/services/voice/sound_alike.dart';
 import 'package:lifeos_yanki/services/voice/ajan_tools.dart';
 import 'package:lifeos_yanki/services/voice/codex_app_server.dart';
 import 'package:lifeos_yanki/services/voice/codex_conversation.dart';
@@ -65,6 +66,7 @@ class _Live extends LiveSession {
     List<String> words = const [],
     bool plain = false,
     bool compress = true,
+    String? resume,
   }) async {
     log.add((model, language, plain));
     if (refuse && !plain) throw const LiveFailure('invalid', code: 1007);
@@ -340,6 +342,31 @@ void main() {
     });
   });
 
+  test('the name alone, noise before it, and a pause within the phrase', () {
+    bool wakes(String said, String phrase, double c, {bool mine = true}) =>
+        isWakePhrase(
+          said,
+          true,
+          phrase,
+          voiced: 5.6,
+          confidence: [for (final w in said.split(' ')) (w, c)],
+          checked: mine,
+        );
+    expect(wakes('yankı', 'yankı', .99), isTrue);
+    expect(wakes('[unk] yankı', 'yankı', .99), isTrue);
+    expect(wakes('yankı', 'yankı', .6), isFalse);
+    expect(wakes('merhaba yankı', 'merhaba yankı', .9), isTrue);
+    expect(wakes('yankı ne', 'yankı', .99), isFalse);
+    expect(wakes('yankı', 'yankı', .99, mine: false), isFalse, reason: 'long');
+  });
+
+  test('a name the dictionary lacks is listened for by its sound', () {
+    const words = ['lu', 'na', 'una', 'masa', 'servis', 'yankı'];
+    expect(SoundAlike.of('luna', words), containsAll(['lu na', 'una']));
+    expect(SoundAlike.of('luna', words), isNot(contains('masa')));
+    expect(SoundAlike.of('xyz', words), isEmpty);
+  });
+
   test('a sentence that begins with the phrase wakes for a known voice', () {
     const heard = 'merhaba yankı bugün ne var';
     bool wakes(String said, {bool leads = true, double yanki = .95}) =>
@@ -373,6 +400,7 @@ void main() {
         'merhaba ipek',
         'hey ipek',
         'ipek açıl',
+        'ipek',
       ]);
       final s = VoiceSettings.fromJson(
         const VoiceSettings(name: 'Zeynep').toJson(),

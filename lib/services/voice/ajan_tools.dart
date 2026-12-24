@@ -30,17 +30,53 @@ abstract class ToolHost {
 /// those the person added. One that changes anything asks first, on
 /// Yankı's screen ([AjanApprovals]).
 class AjanToolHost implements ToolHost {
-  AjanToolHost(this._clients, {AjanGeneralTools? general})
-    : _general = general ?? AjanGeneralTools();
+  AjanToolHost(
+    List<McpClient> clients, {
+    AjanGeneralTools? general,
+    Future<List<McpServerConfig>> Function()? servers,
+  }) : _clients = [...clients],
+       _servers = servers,
+       _general = general ?? AjanGeneralTools();
 
-  static Future<AjanToolHost> open() async {
-    final servers = await McpServers.instance.load(again: true);
-    return AjanToolHost([
-      for (final s in servers)
-        if (s.on && s.command.isNotEmpty)
-          McpClient(s, approve: AjanApprovals.instance.request),
-    ]);
+  static Future<AjanToolHost> open() async => AjanToolHost(
+    const [],
+    servers: () => McpServers.instance.load(again: true),
+  );
+
+  /// The servers as the settings have them now; none in most tests.
+  final Future<List<McpServerConfig>> Function()? _servers;
+
+  /// A server added, changed or turned off in the settings holds in the
+  /// next conversation. The servers were read once, and one turned on was
+  /// not known until Yankı was started again (24.12.2026).
+  Future<void> _follow() async {
+    if (_servers == null) return;
+    final wanted = [
+      for (final s in await _servers())
+        if (s.on && s.command.isNotEmpty) s,
+    ];
+    String as(McpServerConfig s) => jsonEncode(s.toJson()..remove('izinli'));
+    final had = {for (final c in _clients) as(c.server): c};
+    _clients
+      ..clear()
+      ..addAll([
+        for (final s in wanted)
+          had.remove(as(s)) ??
+              McpClient(s, approve: AjanApprovals.instance.request),
+      ]);
+    for (final c in had.values) {
+      _late.remove(c);
+      c.leave();
+    }
   }
+
+  /// Servers that did not list their tools in time: asked again each
+  /// conversation, without holding it up.
+  final _late = <McpClient>{};
+
+  /// Kept with a tool for [FolioLiveTools]: whose it is, and whether the
+  /// person added that server. Not sent to any model.
+  static const server = '_sunucu', added = '_eklenen';
 
   /// What is asked of UYAP: done by the open Folio, started for it.
   static const _uyap = {'uyap_guncelle', 'evrak_indir'};
@@ -50,14 +86,26 @@ class AjanToolHost implements ToolHost {
 
   @override
   Future<List<Map<String, Object?>>> tools() async {
+    await _follow();
+    final asked = [..._clients];
     final listed = await Future.wait([
-      for (final c in _clients)
+      for (final c in asked)
         c.declarations().timeout(
-          const Duration(seconds: 25),
+          _late.contains(c)
+              ? const Duration(milliseconds: 400)
+              : const Duration(seconds: 25),
           onTimeout: () => const [],
         ),
     ]);
-    return [...AjanGeneralTools.declarations, for (final l in listed) ...l];
+    for (final (i, c) in asked.indexed) {
+      listed[i].isEmpty ? _late.add(c) : _late.remove(c);
+    }
+    return [
+      ...AjanGeneralTools.declarations,
+      for (final (i, c) in asked.indexed)
+        for (final t in listed[i])
+          {...t, server: c.server.name, if (!c.server.builtIn) added: true},
+    ];
   }
 
   /// Before Yankı works on the desktop itself: its own full screen goes out

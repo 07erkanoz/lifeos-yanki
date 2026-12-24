@@ -242,8 +242,9 @@ const enEkran = <String, String>{
   'Anahtar çalışıyor ve kaydedildi.': 'The key works and is saved.',
   'Arttıkça cevap gecikir ve ücret artar.':
       'The higher it is, the later the answer and the higher the cost.',
-  'Artık “Merhaba {0}” diyerek çağırabilirsiniz.':
-      'You can now call it with “Merhaba {0}”.',
+  'Artık “{0}” ya da “Merhaba {0}” diyerek çağırabilirsiniz.':
+      'You can now call it with “{0}” or “Merhaba {0}”.',
+  '“{0}” ses tanımanın sözlüğünde yok; benzer seslerle dinlenecek. Seslenince açılmazsa yaygın bir Türkçe ad deneyin. “Yankı” her zaman geçerlidir.': '“{0}” is not in the recognizer’s dictionary; it will listen for similar sounds. If it does not open when called, try a common Turkish name. “Yankı” always works.',
   'Başlayınca her cümle ekranda belirir; onu her zamanki sesinizle, her zaman oturduğunuz yerden okuyun. Bitirince kendiliğinden sıradakine geçer. Ses dosyası saklanmaz, yalnız sesinizin izi bu bilgisayarda kalır.': 'Once you start, each sentence appears on the screen; read it in your usual voice, from where you usually sit. It moves on by itself when you finish. No recording is kept; only your voice print stays on this computer.',
   'Bir daha dene': 'Try once more',
   'Bitti': 'Done',
@@ -305,7 +306,7 @@ const enEkran = <String, String>{
       'The language of the screens and of the conversation.',
   'Kapalıyken konuşmaz ve dinlemez.': 'When off, it neither talks nor listens.',
   'Oturum açılınca başlaması kapalı: oturumu yeniden açınca siz açana kadar dinlemez. Görünüm bölümünden açabilirsiniz.': 'Starting at login is off: after you sign in again it does not listen until you open it. You can turn it on under Look.',
-  '“Merhaba {0}”, “Hey {0}” ya da “{0} açıl” deyin. Bu bilgisayarda tanınır, hiçbir şey dışarı gitmez.': 'Say “Merhaba {0}”, “Hey {0}” or “{0} açıl” (in Turkish). Recognized on this computer; nothing leaves it.',
+  '“{0}”, “Merhaba {0}” ya da “{0} açıl” deyin. Bu bilgisayarda tanınır, hiçbir şey dışarı gitmez.': 'Say “{0}”, “Merhaba {0}” or “{0} açıl” (in Turkish). Recognized on this computer; nothing leaves it.',
   '“Kapan”, “görüşürüz” ya da “teşekkürler” deyince kapanır.':
       'Closes when you say “stop”, “goodbye” or “thanks”.',
   'Sizi tanıması': 'Recognizing you',
@@ -315,6 +316,10 @@ const enEkran = <String, String>{
   'Ses izi yüklenemedi. Sesinizi yeniden tanıtın ya da “Yalnız benim sesim”i kapatın.': 'The voice print could not be loaded. Teach your voice again, or turn “Only my voice” off.',
   'Henüz tanıtılmadı. Yedi kısa cümle okursunuz.':
       'Not taught yet. You read seven short sentences.',
+  'Konuşması': 'How it speaks',
+  'Konuşma sesi': 'Voice loudness',
+  'Yankı’nın sesi. Bilgisayarın ses düzeyini değiştirmez.':
+      'Yankı’s voice. It does not change the computer’s volume.',
   'Mikrofon': 'Microphone',
   'Kulaklık kullanıyorum': 'I use headphones',
   'O konuşurken sözünü kesebilirsiniz.': 'You can cut in while it talks.',

@@ -130,10 +130,11 @@ class VoskRecognizer {
   VoskRecognizer._(this._v, this._r);
 
   /// A piece of PCM in → (what was heard, whether the utterance ended,
-  /// each word's confidence 0–1, and how long its words took in seconds;
-  /// the last two only for an ended one).
-  (String, bool, List<(String, double)>, double) feed(Uint8List pcm) {
-    if (_closed) return ('', false, const [], 0);
+  /// each word's confidence 0–1, how long it took from the first word to
+  /// the last in seconds, and the words alone without the pauses between
+  /// them; the last three only for an ended one).
+  (String, bool, List<(String, double)>, double, double) feed(Uint8List pcm) {
+    if (_closed) return ('', false, const [], 0, 0);
     if (pcm.length > _size) {
       malloc.free(_buffer);
       _size = pcm.length;
@@ -155,9 +156,21 @@ class VoskRecognizer {
           ? 0.0
           : ((words.last['end'] as num?)?.toDouble() ?? 0) -
                 ((words.first['start'] as num?)?.toDouble() ?? 0);
-      return ('${m['text'] ?? m['partial'] ?? ''}', ended, confidence, span);
+      var spoken = 0.0;
+      for (final k in words) {
+        spoken +=
+            ((k['end'] as num?)?.toDouble() ?? 0) -
+            ((k['start'] as num?)?.toDouble() ?? 0);
+      }
+      return (
+        '${m['text'] ?? m['partial'] ?? ''}',
+        ended,
+        confidence,
+        span,
+        spoken,
+      );
     } catch (_) {
-      return ('', ended, const <(String, double)>[], 0.0);
+      return ('', ended, const <(String, double)>[], 0.0, 0.0);
     }
   }
 
@@ -215,10 +228,13 @@ const voskThresholds = {'dusuk': .92, 'orta': .82, 'yuksek': .68};
 
 /// The trigger: the utterance ended, what was heard is exactly the phrase
 /// (no word before or after), every word passes [threshold], and its words
-/// took ≤ 2.5 s. A sentence on TV with the word in it does not.
+/// took ≤ 2.5 s, the pause between "Merhaba" and the name not counted: it
+/// turned a clear one away (24.12.2026). A sentence on TV with the word in
+/// it does not.
 ///
 /// [leads]: a sentence that begins with the phrase wakes too ("Merhaba
-/// Yankı, bugün…" in one breath), for when the voice is checked as well.
+/// Yankı, bugün…" in one breath). [checked]: whose voice it was is asked
+/// next, so noise before it and how long it took do not matter.
 bool isWakePhrase(
   String heard,
   bool ended,
@@ -227,17 +243,24 @@ bool isWakePhrase(
   List<(String, double)> confidence = const [],
   double threshold = .82,
   bool leads = false,
+  bool checked = false,
 }) {
   if (!ended) return false;
-  final m = heard
-      .trim()
-      .split(RegExp(r'\s+'))
-      .where((k) => k.isNotEmpty)
-      .join(' ');
+  var said = [
+    for (final k in heard.trim().split(RegExp(r'\s+')))
+      if (k.isNotEmpty) k,
+  ];
+  checked = checked || leads;
+  if (checked) {
+    final noise = said.takeWhile((k) => k == '[unk]').length;
+    said = said.sublist(noise);
+    if (confidence.length > noise) confidence = confidence.sublist(noise);
+  }
+  final m = said.join(' ');
   final wanted = phrase.trim(), words = wanted.split(' ').length;
   final alone = m == wanted;
   if (!alone && !(leads && m.startsWith('$wanted '))) return false;
-  if (alone && voiced > 2.5) return false;
+  if (alone && !checked && voiced > 2.5) return false;
   if (confidence.length < words) return false;
   return confidence.take(words).every((k) => k.$2 >= threshold);
 }

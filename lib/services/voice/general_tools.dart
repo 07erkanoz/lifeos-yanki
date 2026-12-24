@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:dbus/dbus.dart';
 import 'package:xml/xml.dart';
 
+import 'computer_state.dart';
 import 'voice_settings.dart';
 
 /// Folio Ajan's tools for what is not Folio: the exchange rates, the
@@ -18,24 +19,28 @@ class AjanGeneralTools {
     Future<void> Function(Uri address)? open,
     Future<String> Function(String command)? media,
     Future<String> Function()? homeCity,
+    Future<Map<String, Object?>> Function()? state,
   }) : _fetch = fetch ?? _get,
        _open = open ?? _openHere,
        _media = media ?? _mpris,
-       _homeCity = homeCity ?? _officeCity;
+       _homeCity = homeCity ?? _officeCity,
+       _state = state ?? ComputerState.read;
 
   final Future<String> Function(Uri address) _fetch;
   final Future<void> Function(Uri address) _open;
   final Future<String> Function(String command) _media;
   final Future<String> Function() _homeCity;
+  final Future<Map<String, Object?>> Function() _state;
 
   static const rates = 'doviz_kuru',
       weather = 'hava_durumu',
       news = 'haberler',
       music = 'muzik_ac',
       player = 'medya',
-      site = 'site_ac';
+      site = 'site_ac',
+      computer = 'bilgisayar_durumu';
 
-  static const names = {rates, weather, news, music, player, site};
+  static const names = {rates, weather, news, music, player, site, computer};
 
   static const _readOnly = {
     'readOnlyHint': true,
@@ -45,6 +50,22 @@ class AjanGeneralTools {
   };
 
   static const declarations = <Map<String, Object?>>[
+    {
+      'name': computer,
+      'title': 'Bilgisayarın durumu',
+      'description':
+          'Bu bilgisayarın (PC) şu anki durumu: işlemci ve bellek (RAM) '
+          'kullanımı, disklerdeki boş yer, pil, ne kadardır açık olduğu ve en '
+          'çok bellek kullanan programlar. “Bilgisayarın durumu nasıl”, '
+          '“diskte yer var mı”, “neden yavaş” gibi sorularda hemen kullan.',
+      'inputSchema': {'type': 'object', 'properties': <String, Object?>{}},
+      'annotations': {
+        'readOnlyHint': true,
+        'destructiveHint': false,
+        'idempotentHint': true,
+        'openWorldHint': false,
+      },
+    },
     {
       'name': site,
       'title': 'Web sitesi aç',
@@ -212,6 +233,8 @@ class AjanGeneralTools {
   ) async {
     try {
       switch (name) {
+        case computer:
+          return await _state();
         case rates:
           return await exchangeRates([
             for (final c in (args['kodlar'] as List? ?? const [])) '$c',

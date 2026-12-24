@@ -18,7 +18,9 @@ import 'services/voice/ajan_bridge.dart';
 import 'services/voice/ajan_approval.dart';
 import 'services/voice/ajan_tools.dart';
 import 'services/voice/ajan_voice.dart' show stopWordHeard;
+import 'services/voice/event_log.dart';
 import 'services/voice/folio_ajan.dart';
+import 'services/voice/live_conversation.dart' show LiveConversation, LiveState;
 import 'services/voice/speaker_guard.dart';
 import 'services/voice/voice_print.dart';
 import 'services/voice/wake_word.dart';
@@ -163,6 +165,12 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     AjanToolHost.beforeDesktop = _toDesktop;
     WakeWord.instance.onWake = _woken;
     ajan.addListener(_followWake);
+    LiveConversation.trace = EventLog.add;
+    SpeakerGuard.trace = EventLog.add;
+    _keepWake = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _keepListening(),
+    );
     AiSettings.on.addListener(_followWake);
     ajanFloatOpen.addListener(_floatChanged);
     stopWordHeard.addListener(_stopWord);
@@ -220,6 +228,31 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     if (!wake.on || wake.state.value == WakeState.paused) {
       unawaited(wake.start());
     }
+  }
+
+  /// Whether the wake word has its microphone, looked at now and then: on
+  /// 24.12.2026 Yankı ran with no window and listened to nothing.
+  late final Timer _keepWake;
+  DateTime? _connectingSince;
+
+  void _keepListening() {
+    if (!_wantWake || ajan.voiceStarting) return;
+    if (ajan.voice.active) {
+      // A conversation that never opened keeps the microphone from it.
+      if (ajan.voice.state != LiveState.connecting) {
+        _connectingSince = null;
+      } else if (DateTime.now()
+              .difference(_connectingSince ??= DateTime.now())
+              .inSeconds >
+          150) {
+        _connectingSince = null;
+        EventLog.add('konuşma açılamadı, bırakıldı');
+        unawaited(ajan.voice.stop());
+      }
+      return;
+    }
+    _connectingSince = null;
+    WakeWord.instance.keep();
   }
 
   /// "Merhaba Yankı": from nothing, as Settings › Görünüm › Seslenince says (the
@@ -531,6 +564,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
 
   @override
   void dispose() {
+    _keepWake.cancel();
     _requests.cancel();
     ajan.removeListener(_followWake);
     AiSettings.on.removeListener(_followWake);

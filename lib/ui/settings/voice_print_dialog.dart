@@ -54,7 +54,6 @@ class _VoicePrintDialogState extends State<VoicePrintDialog> {
   double _level = 0;
   StreamSubscription<AudioDataContainer>? _in;
   final _ear = SentenceEar();
-  bool _wakeWasOn = false;
 
   @override
   void dispose() {
@@ -64,8 +63,8 @@ class _VoicePrintDialogState extends State<VoicePrintDialog> {
 
   Future<void> _open() async {
     if (_in != null) return;
-    _wakeWasOn = WakeWord.instance.state.value == WakeState.listening;
-    await WakeWord.instance.pause();
+    _lent = true;
+    await WakeWord.instance.lend();
     final recorder = Recorder.instance;
     await recorder.init(
       format: PCMFormat.s16le,
@@ -83,7 +82,7 @@ class _VoicePrintDialogState extends State<VoicePrintDialog> {
   Future<void> _close() async {
     final sub = _in;
     _in = null;
-    if (sub == null) return;
+    if (sub == null) return _giveBack();
     await sub.cancel();
     try {
       final recorder = Recorder.instance;
@@ -92,7 +91,16 @@ class _VoicePrintDialogState extends State<VoicePrintDialog> {
         recorder.deinit();
       }
     } catch (_) {}
-    if (_wakeWasOn) await WakeWord.instance.resume();
+    await _giveBack();
+  }
+
+  /// The microphone back to the wake word, opened here or not.
+  bool _lent = false;
+
+  Future<void> _giveBack() async {
+    if (!_lent) return;
+    _lent = false;
+    await WakeWord.instance.giveBack();
   }
 
   /// One sentence, asked for until it is heard.

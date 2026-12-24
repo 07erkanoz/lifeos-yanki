@@ -44,7 +44,15 @@ class VoiceSettings {
     this.geminiModel = LiveSession.standard,
     this.geminiThinking = 'low',
     this.geminiEar = 'dusuk',
+    this.loudness = 'yuksek',
   });
+
+  /// How loud Yankı speaks. OpenAI's voice comes some 10 dB quieter than
+  /// music and films do (measured 24.12.2026: -26 dB on average, -9 at the
+  /// highest), so it is made louder unless the person wants it as it comes.
+  final String loudness;
+  static const loudnesses = {'normal': 1.0, 'yuksek': 2.0, 'cok': 3.0};
+  double get gain => loudnesses[loudness] ?? 2;
 
   /// What the person calls Yankı; empty, Yankı ([YankiName]).
   final String name;
@@ -163,6 +171,9 @@ class VoiceSettings {
               : LiveSession.standard,
           geminiThinking: '${json['gemini_dusunme'] ?? 'low'}',
           geminiEar: json['gemini_kulak'] == 'yuksek' ? 'yuksek' : 'dusuk',
+          loudness: loudnesses.containsKey(json['ses_duzeyi'])
+              ? '${json['ses_duzeyi']}'
+              : 'yuksek',
         )
       : const VoiceSettings();
 
@@ -193,6 +204,7 @@ class VoiceSettings {
     'gemini_model': geminiModel,
     'gemini_dusunme': geminiThinking,
     'gemini_kulak': geminiEar,
+    'ses_duzeyi': loudness,
   };
 
   VoiceSettings copyWith({
@@ -222,6 +234,7 @@ class VoiceSettings {
     String? geminiModel,
     String? geminiThinking,
     String? geminiEar,
+    String? loudness,
   }) => VoiceSettings(
     on: on ?? this.on,
     headphones: headphones ?? this.headphones,
@@ -249,6 +262,7 @@ class VoiceSettings {
     geminiModel: geminiModel ?? this.geminiModel,
     geminiThinking: geminiThinking ?? this.geminiThinking,
     geminiEar: geminiEar ?? this.geminiEar,
+    loudness: loudness ?? this.loudness,
   );
 
   static Future<File> Function() file = () async =>

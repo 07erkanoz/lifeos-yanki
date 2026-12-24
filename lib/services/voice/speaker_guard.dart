@@ -69,6 +69,16 @@ class SpeakerGuard {
     }
   }
 
+  static void Function(String what)? trace;
+
+  /// Yankı speaks through the loudspeaker now: what is left of its voice in
+  /// the microphone is not another person in the room ([_check]).
+  bool overVoice = false;
+
+  /// Speech is being held, checked or passed on: not a voice already told
+  /// to be another's.
+  bool get hearing => _turn != _Turn.quiet && _turn != _Turn.dropping;
+
   /// A new conversation, opened by the person.
   void opened() => _theirs = true;
 
@@ -228,6 +238,7 @@ class SpeakerGuard {
         _ended = !speaking;
         if (_heldSpeech >= _enough || (_ended && _heldSpeech >= _minimum)) {
           _turn = _Turn.checking;
+          _overOwn = overVoice;
           unawaited(_check(send, _generation));
         }
       case _Turn.checking:
@@ -244,7 +255,7 @@ class SpeakerGuard {
     if (!speaking && _turn == _Turn.checking) _ended = true;
   }
 
-  bool _ended = false;
+  bool _ended = false, _overOwn = false;
 
   Future<void> _check(void Function(Uint8List) send, int generation) async {
     final samples = RecentSound();
@@ -253,7 +264,12 @@ class SpeakerGuard {
     }
     final verdict = await _verify(samples.last(const Duration(seconds: 3)));
     if (generation != _generation || _turn != _Turn.checking) return;
-    final mine = settle(verdict);
+    if (_overOwn) trace?.call('Yankı konuşurken ses: ${verdict.name}');
+    // Another voice under Yankı's own is likely its own: not sent, but it
+    // does not make the person's next "evet" a stranger's either.
+    final mine = _overOwn && verdict == SpeakerVerdict.other
+        ? false
+        : settle(verdict);
     if (mine == true) {
       for (final p in _held) {
         send(p);

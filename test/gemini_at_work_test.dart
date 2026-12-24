@@ -12,6 +12,10 @@ import 'package:lifeos_yanki/services/voice/live_tools.dart';
 import 'package:lifeos_yanki/services/voice/speech_gate.dart';
 
 class _Mic extends LiveMicrophone {
+  _Mic({this.clean = false});
+  final bool clean;
+  @override
+  bool get echoFree => clean;
   late void Function(Uint8List) take;
   @override
   Future<void> open(void Function(Uint8List pcm) t) async => take = t;
@@ -20,7 +24,9 @@ class _Mic extends LiveMicrophone {
 }
 
 class _Speaker extends LiveSpeaker {
-  bool sounding = false;
+  bool sounding = false, ducked = false;
+  @override
+  void duck(bool on) => ducked = on;
   @override
   bool get playing => sounding;
   @override
@@ -42,8 +48,11 @@ class _Vad implements SpeechDetector {
 
 class _Session extends LiveSession {
   _Session(super.events);
-  int sent = 0;
+  int sent = 0, pauses = 0;
   bool shut = false;
+  String? resumed;
+  @override
+  void pauseAudio() => pauses++;
   final answers = <Map<String, Object?>>[], texts = <String>[];
   @override
   bool get open => !shut;
@@ -61,7 +70,8 @@ class _Session extends LiveSession {
     List<String> words = const [],
     bool plain = false,
     bool compress = true,
-  }) async {}
+    String? resume,
+  }) async => resumed = resume;
   @override
   void sendAudio(Uint8List pcm) => sent++;
   @override
@@ -181,7 +191,7 @@ void main() {
       sessions.single.events.audio!(Uint8List(4800));
       sessions.single.events.turnComplete!();
       time.elapse(const Duration(seconds: 4));
-      expect(sessions, hasLength(2), reason: 'done: a small session again');
+      expect(sessions, hasLength(1), reason: 'one session, one conversation');
       expect(live.active, isTrue);
     });
   });
@@ -332,7 +342,22 @@ void main() {
   test('pictures do not shorten a session; a model is asked without it', () {
     final setup =
         LiveSession.setup(instruction: '', tools: const [])['setup']! as Map;
-    expect(setup['contextWindowCompression'], {'slidingWindow': {}});
+    final letGo = setup['contextWindowCompression'] as Map;
+    expect(letGo['triggerTokens'], lessThan(40000), reason: 're-billed');
+    expect(
+      (letGo['slidingWindow'] as Map)['targetTokens'],
+      lessThan(letGo['triggerTokens'] as int),
+    );
+    expect(setup['sessionResumption'], isEmpty);
+    expect(
+      (LiveSession.setup(
+            instruction: '',
+            tools: const [],
+            resume: 'h',
+          )['setup']!
+          as Map)['sessionResumption'],
+      {'handle': 'h'},
+    );
     final less =
         LiveSession.setup(
               instruction: '',
@@ -347,6 +372,114 @@ void main() {
           as Map)['languageCode'],
       'tr-TR',
     );
+  });
+
+  test('Live silent after a tool is asked to go on, not for ever', () {
+    talking((time) {
+      calls('1', 'bilgisayar_durumu');
+      time.flushMicrotasks();
+      tools.calls.single.$2.complete({'islemci': '%3'});
+      time.flushMicrotasks();
+      time.elapse(const Duration(seconds: 5));
+      expect(sessions.single.texts, isEmpty, reason: 'given its time');
+      time.elapse(const Duration(seconds: 3));
+      expect(sessions.single.texts, hasLength(1));
+      time.elapse(const Duration(seconds: 60));
+      expect(sessions.single.texts, hasLength(2));
+    });
+  });
+
+  test('Live that goes on is not asked to', () {
+    talking((time) {
+      calls('1', 'bilgisayar_durumu');
+      time.flushMicrotasks();
+      tools.calls.single.$2.complete({});
+      time.flushMicrotasks();
+      sessions.single.events.audio!(Uint8List(4800));
+      time.elapse(const Duration(seconds: 15));
+      expect(sessions.single.texts, isEmpty);
+    });
+  });
+
+  test('question after question stays in one session', () {
+    talking((time) {
+      for (var i = 0; i < 5; i++) {
+        sessions.single.events.heard!('soru');
+        sessions.single.events.audio!(Uint8List(4800));
+        sessions.single.events.turnComplete!();
+        speaker.sounding = false;
+        time.elapse(const Duration(seconds: 5));
+      }
+      expect(sessions, hasLength(1));
+      expect(sessions.single.shut, isFalse);
+    });
+  });
+
+  test('a connection about to end is taken up where it was', () {
+    talking((time) {
+      sessions.single.handle = 'kol';
+      sessions.single.events.goingAway!();
+      time.elapse(const Duration(seconds: 2));
+      expect(sessions, hasLength(2));
+      expect(sessions.last.resumed, 'kol');
+      expect(sessions.first.shut, isTrue);
+    });
+  });
+
+  test('not in the middle of the work', () {
+    talking((time) {
+      calls('1', 'folio_ajan_sor');
+      sessions.single.events.goingAway!();
+      time.elapse(const Duration(seconds: 10));
+      expect(sessions, hasLength(1));
+    });
+  });
+
+  group('the person speaks over Yankı', () {
+    late _Session s;
+    Future<void> begin(_Mic m) async {
+      mic = m;
+      speaker = _Speaker();
+      live = LiveConversation(
+        tools: _Tools(),
+        key: () async => 'x',
+        session: (e) => s = _Session(e),
+        microphone: mic,
+        speaker: speaker,
+        detector: () async => _Vad(),
+        prepare: () async {},
+      );
+      await live.start();
+      addTearDown(live.stop);
+      s.events.audio!(Uint8List(4800));
+    }
+
+    test('and is heard, its echo taken out', () async {
+      await begin(_Mic(clean: true));
+      mic.take(pcm);
+      mic.take(pcm);
+      expect(s.sent, 2);
+      expect(s.pauses, 0);
+      expect(speaker.ducked, isTrue, reason: 'quieter at once');
+      s.events.interrupted!();
+      expect(speaker.sounding, isFalse);
+    });
+
+    test('where it cannot be, Live is told the microphone is shut', () async {
+      await begin(_Mic());
+      mic.take(pcm);
+      mic.take(pcm);
+      expect(s.sent, 0);
+      expect(s.pauses, 1);
+    });
+  });
+
+  test('a session tells how it is taken up again, when it can be', () {
+    final s = LiveSession(LiveEvents());
+    s.take('{"sessionResumptionUpdate":{"newHandle":"a","resumable":true}}');
+    expect(s.handle, 'a');
+    s.take('{"sessionResumptionUpdate":{"resumable":false}}');
+    expect(s.handle, isNull);
   });
 
   test('a turn that ends with the model still at work says so', () {

@@ -5,6 +5,7 @@ import 'dart:io';
 import '../ai/ai_keys.dart';
 import 'ajan_tools.dart';
 import 'general_tools.dart';
+import 'tool_search.dart';
 
 /// What Live may call, and what answers it.
 abstract class LiveToolBox {
@@ -92,6 +93,13 @@ class FolioLiveTools implements LiveToolBox {
   /// The rest of them (TV, the cast, files to a nearby device…) are found
   /// with [findTool]. Declared only when the LifeOS server lists them.
   static const lifeosCore = {
+    // "Bilgisayarın durumu nasıl" (24.12.2026): the rules name these, none
+    // was declared, the search did not find them, and Yankı said it had no
+    // tools at all.
+    'lifeos_doctor',
+    'lifeos_processes',
+    'lifeos_printers',
+    'lifeos_lifeos_read',
     'lifeos_agenda',
     'lifeos_agenda_add',
     'lifeos_phone_dial',
@@ -122,7 +130,10 @@ class FolioLiveTools implements LiveToolBox {
   /// Put before the lawyer in the AI panel: there is no panel here.
   static const _panelOnly = {'bulgu_oner', 'taslak_oner'};
 
-  static const _summaryOver = 2500, _keptAsIs = 600, _mostPromoted = 8;
+  static const _summaryOver = 2500,
+      _keptAsIs = 600,
+      _mostPromoted = 8,
+      _mostAdded = 15;
   static const flashModel = 'gemini-3.8-flash';
 
   ToolHost? _ready;
@@ -139,8 +150,10 @@ class FolioLiveTools implements LiveToolBox {
   @override
   void conversationEnded() => _ready?.conversationEnded();
 
-  Future<Map<String, Map<String, Object?>>> _tools() async {
-    if (_all case final all?) return all;
+  /// [again]: asked anew for a new session; a server that was late or
+  /// turned on since has its tools then (each keeps its own list).
+  Future<Map<String, Map<String, Object?>>> _tools({bool again = false}) async {
+    if (_all case final all? when !again) return all;
     final host = _ready ??= await _host();
     return _all = {
       for (final t in await host.tools())
@@ -158,10 +171,19 @@ class FolioLiveTools implements LiveToolBox {
 
   @override
   Future<List<Map<String, Object?>>> declarations() async {
-    final all = await _tools();
+    final all = await _tools(again: true);
+    // A small server the person added is at hand whole; a large one's tools
+    // are found, as Folio's and LifeOS's are.
+    final added = [
+      for (final t in all.values)
+        if (t[AjanToolHost.added] == true) '${t['name']}',
+    ];
+    final whole = added.length <= _mostAdded ? added.toSet() : const <String>{};
     return [
       for (final t in all.values)
-        if (core.contains(t['name']) || _promoted.contains(t['name']))
+        if (core.contains(t['name']) ||
+            _promoted.contains(t['name']) ||
+            whole.contains(t['name']))
           _declare(t),
       _find(all),
       _run,
@@ -176,21 +198,26 @@ class FolioLiveTools implements LiveToolBox {
       : '\n\nSon araç özetleri (metin_id ile asılları sorulabilir):\n'
             '${_summaries.join('\n')}';
 
-  /// What may be found, by kind, for the description of [findTool].
+  /// What may be found, by whose it is, for the description of [findTool].
   static String _map(Map<String, Map<String, Object?>> all) {
-    final rest = [
-      for (final n in all.keys)
-        if (!core.contains(n)) n,
-    ];
-    return rest.join(', ');
+    final groups = <String, List<String>>{};
+    for (final e in all.entries) {
+      if (core.contains(e.key)) continue;
+      (groups['${e.value[AjanToolHost.server] ?? 'Diğer'}'] ??= []).add(e.key);
+    }
+    return [for (final g in groups.entries) '${g.key}: ${g.value.join(', ')}']
+        .join('. ');
   }
 
   Map<String, Object?> _find(Map<String, Map<String, Object?>> all) => {
     'name': findTool,
     'description':
-        'Elindeki araçlarla yapamadığın bir istekte "yapamam" demeden ÖNCE '
-        'bunu çağır: ihtiyacı kendi sözlerinle yaz; uygun araçları (ad, '
-        'açıklama, parametreler) döndürür, sonra $runTool ile çalıştır. '
+        'Bilgisayarda sana hemen gösterilenlerden çok daha fazla araç var '
+        '(${all.length} tane). Elindekilerle yapamadığın bir istekte '
+        '"yapamam" ya da "aracım yok" demeden ÖNCE bunu çağır: ihtiyacı kendi '
+        'sözlerinle yaz; uygun araçları (ad, '
+        'açıklama, parametreler) döndürür, sonra $runTool ile çalıştır. Adını '
+        'zaten biliyorsan aramadan $runTool ile çalıştır. '
         'Bulunabilecek araçlar: ${_map(all)}.',
     'parametersJsonSchema': {
       'type': 'object',
@@ -281,16 +308,6 @@ class FolioLiveTools implements LiveToolBox {
     return _answered(name, await _ready!.call(name, args), question);
   }
 
-  static String _fold(String s) => s
-      .toLowerCase()
-      .replaceAll('ı', 'i')
-      .replaceAll('ğ', 'g')
-      .replaceAll('ü', 'u')
-      .replaceAll('ş', 's')
-      .replaceAll('ö', 'o')
-      .replaceAll('ç', 'c')
-      .replaceAll('i̇', 'i');
-
   static String _cut(String s, int n) =>
       s.length > n ? '${s.substring(0, n)}…' : s;
 
@@ -315,37 +332,23 @@ class FolioLiveTools implements LiveToolBox {
     };
   }
 
-  /// The tools that fit [need], best first: words of the need in a tool's
-  /// name count three, in its description one (stems, so that Turkish
-  /// endings do not matter).
+  /// The tools that fit [need], best first ([ToolSearch]).
   static Map<String, Object?> found(
     String need,
     Map<String, Map<String, Object?>> all,
   ) {
-    const stop = {'icin', 'ile', 've', 'bir', 'bu', 'olan', 'var', 'nedir'};
-    final words = _fold(need)
-        .split(RegExp(r'[^a-z0-9]+'))
-        .where((w) => w.length >= 3 && !stop.contains(w))
-        .map((w) => w.length > 5 ? w.substring(0, 5) : w)
-        .toList();
-    final scored = <(Map<String, Object?>, int)>[];
-    for (final t in all.values) {
-      final name = _fold('${t['name']}'.replaceAll('_', ' '));
-      final text = _fold('${t['description'] ?? ''}');
-      var score = 0;
-      for (final w in words) {
-        if (name.contains(w)) score += 3;
-        if (text.contains(w)) score += 1;
-      }
-      if (score > 0) scored.add((t, score));
-    }
-    scored.sort((a, b) => b.$2.compareTo(a.$2));
-    if (scored.isEmpty) {
-      return {'sonuc': 'uygun araç bulunamadı', 'araclar': all.keys.join(', ')};
+    final fit = ToolSearch.best(need, all.values);
+    if (fit.isEmpty) {
+      return {
+        'sonuc':
+            'bu sözlerle uygun araç bulunamadı; aşağıdaki adlardan uyanı '
+            '$runTool ile çalıştır ya da başka sözlerle yeniden ara',
+        'araclar': _map(all),
+      };
     }
     return {
       'araclar': [
-        for (final (t, _) in scored.take(5))
+        for (final t in fit)
           {
             'ad': t['name'],
             'aciklama': _cut('${t['description'] ?? ''}', 300),

@@ -8,6 +8,11 @@ abstract final class YankiName {
 
   static bool get given => current != own;
 
+  /// For the voices: they answer to their first name too.
+  static String get alsoOwn => given
+      ? 'Bu adı sana kullanıcı verdi; “$own” diye seslenirse o da sensin. '
+      : '';
+
   /// [typed] as a name is kept: one or two words of letters, each with a
   /// capital; empty when nothing is left of it.
   static String clean(String typed) {
