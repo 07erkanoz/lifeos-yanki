@@ -10,6 +10,7 @@ import 'l10n/dil.dart';
 import 'services/ai/ai_assistant.dart';
 import 'services/desktop/desktop_instance.dart';
 import 'services/desktop/global_shortcut.dart';
+import 'services/desktop/window_turns.dart';
 import 'services/desktop/kwin_placement.dart';
 import 'services/desktop/yanki_tray.dart';
 import 'services/mcp/mcp_client.dart';
@@ -125,10 +126,12 @@ class AjanApp extends StatefulWidget {
 
 class _AjanAppState extends State<AjanApp> with WindowListener {
   final appearance = ThemeController();
-  final _card = GlobalKey();
+
+  /// The orb out now: each a new one, telling the window its own area.
+  int _orb = 0;
   late final StreamSubscription<List<String>> _requests;
   var _mode = _Mode.hidden;
-  bool _switching = false;
+  final _turns = WindowTurns();
 
   FolioAjan get ajan => FolioAjan.instance;
 
@@ -264,35 +267,60 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     if (_mode == _Mode.hidden && !_stays) await _quit();
   }
 
-  Future<void> _full(String? token) async {
-    if (_switching) return;
-    _switching = true;
-    try {
-      final from = _mode;
-      setState(() => _mode = _Mode.full);
-      ajanFloatOpen.value = false;
+  Future<void> _full(String? token) {
+    setState(() => _mode = _Mode.full);
+    ajanFloatOpen.value = false;
+    return _turns.run((mine) async {
       unawaited(KwinPlacement.orb(false));
-      await windowManager.setAlwaysOnTop(false);
-      await windowManager.setSkipTaskbar(false);
-      if (from == _Mode.hidden) {
-        // The screen's size before it is shown, full screen once it is (a
-        // hidden window's is not changed on Wayland): never small first.
-        final display = PlatformDispatcher.instance.displays.first;
-        await windowManager.setBounds(
-          Offset.zero & (display.size / display.devicePixelRatio),
-        );
+      await WindowTurns.steps(mine, [
+        () => GlobalShortcut.touchable(null),
+        () => windowManager.setAlwaysOnTop(false),
+        () => windowManager.setSkipTaskbar(false),
+        () async {
+          if (await windowManager.isVisible() || !mine()) return;
+          // The screen's size before it is shown, full screen once it is (a
+          // hidden window's is not changed on Wayland): never small first.
+          final display = PlatformDispatcher.instance.displays.first;
+          await windowManager.setBounds(
+            Offset.zero & (display.size / display.devicePixelRatio),
+          );
+        },
+        () async {
+          // Put behind ([_background]): back from the taskbar.
+          if (await windowManager.isMinimized() && mine()) {
+            await windowManager.restore();
+          }
+        },
+        windowManager.show,
+        () => windowManager.setFullScreen(true),
+        () => _activate(token),
+        windowManager.focus,
+        () => AjanBridge.setShown(true),
+      ]);
+    });
+  }
+
+  /// The window forward, with the desktop's own token for it.
+  static Future<void> _activate(String? token) async {
+    try {
+      await GlobalShortcut.channel.invokeMethod('activate', token ?? '');
+    } catch (_) {}
+  }
+
+  /// The shown window made [size], until it is. A window hidden while full
+  /// screen comes back as large as the screen whatever it was told before:
+  /// the orb then lay in a clear window over the whole desktop until KWin's
+  /// script made it small, and for good when that did not run (24.12.2026).
+  static Future<void> _fit(Size size, bool Function() mine) async {
+    for (var i = 0; i < 25 && mine(); i++) {
+      await windowManager.setSize(size);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      if (!mine()) return;
+      final now = await windowManager.getSize();
+      if ((now.width - size.width).abs() < 2 &&
+          (now.height - size.height).abs() < 2) {
+        return;
       }
-      // Put behind ([_background]): back from the taskbar.
-      if (await windowManager.isMinimized()) await windowManager.restore();
-      await windowManager.show();
-      await windowManager.setFullScreen(true);
-      try {
-        await GlobalShortcut.channel.invokeMethod('activate', token ?? '');
-      } catch (_) {}
-      await windowManager.focus();
-      if (from == _Mode.hidden) await AjanBridge.setShown(true);
-    } finally {
-      _switching = false;
     }
   }
 
@@ -312,46 +340,59 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
         await Future<void>.delayed(const Duration(milliseconds: 250));
       } else if (_mode == _Mode.compact && await windowManager.isFocused()) {
         await KwinPlacement.handBack().timeout(const Duration(seconds: 1));
+      } else {
+        // Another tool called at once is already making it small.
+        await _turns.last.timeout(const Duration(seconds: 3));
       }
     } catch (_) {}
   }
 
   /// The floating orb.
   Future<void> _compact({bool handBack = false}) async {
-    if (_switching || _mode == _Mode.compact) return;
-    _switching = true;
-    try {
-      final from = _mode;
-      // The settings laid over the full screen would stay over the orb.
-      if (_inSettings) _navigator.currentState?.popUntil((r) => r.isFirst);
-      setState(() => _mode = _Mode.compact);
-      ajanFloatOpen.value = true;
-      if (await windowManager.isFullScreen()) {
-        await windowManager.setFullScreen(false);
-        for (var i = 0; i < 20 && await windowManager.isFullScreen(); i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
-      }
-      await windowManager.setSize(YankiOrb.size);
-      // Top right, where it is out of the way (X11; Wayland places it).
-      final display = PlatformDispatcher.instance.displays.first;
-      final screen = display.size / display.devicePixelRatio;
-      await windowManager.setPosition(
-        Offset(screen.width - YankiOrb.size.width - 24, 48),
-      );
-      await windowManager.setAlwaysOnTop(true);
-      await windowManager.setSkipTaskbar(true);
-      if (from == _Mode.hidden || from == _Mode.settings) {
-        await windowManager.show();
-        await AjanBridge.setShown(true);
-      }
+    if (_mode == _Mode.compact) return;
+    // The settings laid over the full screen would stay over the orb.
+    if (_inSettings) _navigator.currentState?.popUntil((r) => r.isFirst);
+    setState(() {
+      _mode = _Mode.compact;
+      _orb++;
+    });
+    ajanFloatOpen.value = true;
+    return _turns.run((mine) async {
+      final small = await WindowTurns.steps(mine, [
+        () async {
+          if (!await windowManager.isFullScreen() || !mine()) return;
+          await windowManager.setFullScreen(false);
+          for (
+            var i = 0;
+            i < 20 && mine() && await windowManager.isFullScreen();
+            i++
+          ) {
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+          }
+        },
+        () => windowManager.setSize(YankiOrb.size),
+        // Top right, where it is out of the way (X11; Wayland places it).
+        () {
+          final display = PlatformDispatcher.instance.displays.first;
+          final screen = display.size / display.devicePixelRatio;
+          return windowManager.setPosition(
+            Offset(screen.width - YankiOrb.size.width - 24, 48),
+          );
+        },
+        () => windowManager.setAlwaysOnTop(true),
+        () => windowManager.setSkipTaskbar(true),
+        windowManager.show,
+      ]);
+      if (!small) return;
       // Wayland: what GTK cannot ask of KWin (above others, out of the
       // task manager, top right), a KWin script does.
       final placed = KwinPlacement.orb(true, handBack: handBack);
-      handBack ? await placed : unawaited(placed);
-    } finally {
-      _switching = false;
-    }
+      await WindowTurns.steps(mine, [
+        () => _fit(YankiOrb.size, mine),
+        () => AjanBridge.setShown(true),
+        if (handBack) () => placed,
+      ]);
+    });
   }
 
   /// Settings in a window of their own, not the full screen (19.12.2026:
@@ -360,31 +401,30 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
   _Mode _beforeSettings = _Mode.hidden;
 
   Future<void> _settingsWindow([String? token]) async {
-    if (_switching) return;
     if (_mode == _Mode.full) return _openSettings();
     if (_mode == _Mode.settings) {
       await windowManager.focus();
       return;
     }
-    _switching = true;
-    try {
-      _beforeSettings = _mode;
-      setState(() => _mode = _Mode.settings);
-      ajanFloatOpen.value = false;
+    _beforeSettings = _mode;
+    setState(() => _mode = _Mode.settings);
+    ajanFloatOpen.value = false;
+    const size = Size(980, 760);
+    return _turns.run((mine) async {
       unawaited(KwinPlacement.orb(false));
-      await windowManager.setAlwaysOnTop(false);
-      await windowManager.setSkipTaskbar(false);
-      await windowManager.setSize(const Size(980, 760));
-      await windowManager.center();
-      await windowManager.show();
-      try {
-        await GlobalShortcut.channel.invokeMethod('activate', token ?? '');
-      } catch (_) {}
-      await windowManager.focus();
-      await AjanBridge.setShown(true);
-    } finally {
-      _switching = false;
-    }
+      await WindowTurns.steps(mine, [
+        () => GlobalShortcut.touchable(null),
+        () => windowManager.setAlwaysOnTop(false),
+        () => windowManager.setSkipTaskbar(false),
+        () => windowManager.setSize(size),
+        windowManager.center,
+        windowManager.show,
+        () => _activate(token),
+        windowManager.focus,
+        () => _fit(size, mine),
+        () => AjanBridge.setShown(true),
+      ]);
+    });
   }
 
   Future<void> _settingsClosed() async {
@@ -406,8 +446,6 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     if (!ajanFloatOpen.value && _mode == _Mode.compact) unawaited(_hide());
   }
 
-  /// No window; the conversation ends with it. Listening for "Ajan açıl"
-  /// goes on, or the program ends when it is not wanted.
   /// [work], but never longer than [most]: closing must not wait on a
   /// voice or a microphone that does not answer.
   static Future<void> _brief(
@@ -428,20 +466,32 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
     ajanFloatOpen.value = false;
     unawaited(KwinPlacement.orb(false));
     AjanApprovals.instance.cancel();
-    await _brief(windowManager.hide);
-    await _brief(() => windowManager.setAlwaysOnTop(false));
-    await _brief(() => windowManager.setSkipTaskbar(false));
-    await _brief(() async {
-      if (await windowManager.isFullScreen()) {
-        await windowManager.setFullScreen(false);
-      }
+    final done = _turns.run((mine) async {
+      final hidden = await WindowTurns.steps(mine, [
+        // Again: the change it cut short may have shown it.
+        () => _brief(windowManager.hide),
+        // Were it ever left shown, clear as it is, clicks go through it.
+        () => _brief(() => GlobalShortcut.touchable(Rect.zero)),
+        () => _brief(() => windowManager.setAlwaysOnTop(false)),
+        () => _brief(() => windowManager.setSkipTaskbar(false)),
+        () => _brief(() async {
+          if (await windowManager.isFullScreen()) {
+            await windowManager.setFullScreen(false);
+          }
+        }),
+        () => _brief(() => AjanBridge.setShown(false)),
+        () async {
+          if (ajan.voice.active) {
+            await _brief(ajan.voice.stop, const Duration(seconds: 3));
+          }
+        },
+      ]);
+      if (!hidden) return;
+      if (!_stays) return _quit();
+      _followWake();
     });
-    await _brief(() => AjanBridge.setShown(false));
-    if (ajan.voice.active) {
-      await _brief(ajan.voice.stop, const Duration(seconds: 3));
-    }
-    if (!_stays) return _quit();
-    _followWake();
+    unawaited(_brief(windowManager.hide));
+    return done;
   }
 
   /// The program ends, whatever does not let go: four seconds at most.
@@ -524,7 +574,7 @@ class _AjanAppState extends State<AjanApp> with WindowListener {
         _Mode.compact => Align(
           alignment: Alignment.topLeft,
           child: YankiOrb(
-            key: _card,
+            key: ValueKey(_orb),
             ajan: ajan,
             onFull: () => unawaited(_full(null)),
             onClose: () => unawaited(_hide()),

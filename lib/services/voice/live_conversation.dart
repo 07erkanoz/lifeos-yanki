@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import '../../l10n/dil.dart';
 
 import 'package:flutter/foundation.dart';
 
 import '../ai/ai_keys.dart';
+import 'ajan_tools.dart';
 import 'ajan_voice.dart';
 import 'live_audio.dart';
 import 'live_session.dart';
@@ -128,7 +130,8 @@ String ajanScreen() =>
     'liste boşsa ya da resme bakman gerekiyorsa al. Sonucunu görmeden '
     'yapılabilecek adımları (alana yaz, enter, düğmeye tıkla) tek '
     'lifeos_screen_batch ile yap, tek tek çağırma. Yaptığın her adımı '
-    'anlatma, bitince söyle. Ekranda geri alınamayan son adımdan (gönder, '
+    'anlatma, bitince söyle. İş sürerken kullanıcı konuşursa önce onu dinle: '
+    '“dur” derse bırak, düzeltirse işi yeni sözüne göre sürdür. Ekranda geri alınamayan son adımdan (gönder, '
     'sil, satın al, öde) hemen önce dur ve kullanıcıdan “evet” iste. '
     'lifeos_screen_ araçları kapalıysa kullanıcıya Yankı’nın ayarlarında '
     '“Bilgisayarı yönetsin”i açmasını söyle.';
@@ -168,7 +171,10 @@ String ajanDates(DateTime now) =>
 ///   Hands free, the conversation then waits for speech on the computer
 ///   ([SpeechGate]); no sound and no silence is billed meanwhile.
 /// - Without headphones nothing is sent while Live speaks: its voice would
-///   come back through the microphone and cut itself off.
+///   come back through the microphone and cut itself off. While its tools
+///   work and it is quiet, the person is heard ("dur", "o değil").
+/// - A session is not renewed, and a lost one is opened again, while work
+///   is under way ([_busy]).
 /// - Live calls Folio's tools itself ([FolioLiveTools]: a few declared,
 ///   the rest found when needed, long answers summarized); heavy work goes
 ///   to the lawyer's AI program.
@@ -208,9 +214,9 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   String model = LiveSession.standard, thinking = 'low';
   bool eager = false;
 
-  /// A model refused the language or the words to listen for: not sent to
-  /// it again.
-  final _plain = <String>{};
+  /// What a model refused in the setup is not sent to it again: 1, the
+  /// compression; 2, the language and the words to listen for too.
+  final _less = <String, int>{};
 
   static const _mostSameSession = 3;
   static const _contextLines = 8, _contextChars = 300;
@@ -272,6 +278,41 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   bool _handsFree = false;
   bool _renewing = false;
   int _sameSession = 0;
+
+  /// Tools ran in this session: its end of a turn may not be the work's.
+  bool _worked = false;
+
+  /// When a tool's answer was given to Live that it has not taken up yet.
+  DateTime? _owed;
+  Timer? _renewSoon;
+
+  /// Calls Live gave up on when the person spoke, and what they still do.
+  final _given = <String>{};
+  final _still = <String, _Work>{};
+
+  /// What a tool found while no session was open to hear it.
+  final _untold = <void Function(LiveSession)>[];
+  int _reopened = 0;
+
+  /// Counts the conversations stopped: what was being opened for one is
+  /// not for the next.
+  int _stops = 0;
+
+  /// Live's voice was coming from the loudspeaker, and until when its echo
+  /// may be in the room.
+  bool _muted = false;
+  DateTime _echoUntil = DateTime(0);
+  static const _echo = Duration(milliseconds: 250);
+
+  /// How long Live is given to take up a tool's answer: a new session
+  /// would know nothing of it.
+  static const _takesUp = Duration(seconds: 3), _owes = Duration(seconds: 25);
+
+  /// Work under way: a tool, or an answer Live has yet to speak of.
+  bool get _busy =>
+      _working.any ||
+      (_session?.inProgress ?? false) ||
+      (_owed != null && DateTime.now().difference(_owed!) < _owes);
   final _working = WorkCount();
   bool _replying = false;
   final _waitingSound = <Uint8List>[];
@@ -303,6 +344,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     if (active) return;
     error = null;
     _handsFree = handsFree;
+    final stops = _stops;
     try {
       await _prepare();
       if (handsFree) {
@@ -312,6 +354,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       } else {
         await _openSession();
       }
+      if (stops != _stops) return;
       final guard = SpeakerGuard.instance;
       // Only-me may be enabled while this microphone is already open.
       _guardDetector ??= await _detector();
@@ -353,8 +396,10 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   @override
   Future<void> stop() async {
+    _stops++;
     _clock?.cancel();
     _clock = null;
+    _forget();
     final s = _session;
     _session = null;
     AjanApprovals.instance.cancel();
@@ -380,6 +425,17 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     super.dispose();
   }
 
+  /// What was kept of the work under way.
+  void _forget() {
+    _renewSoon?.cancel();
+    _owed = null;
+    _worked = _muted = false;
+    _given.clear();
+    _still.clear();
+    _untold.clear();
+    _reopened = 0;
+  }
+
   Future<LiveSession> _connect() async {
     final key = await _key();
     if (key == null || key.isEmpty) {
@@ -391,7 +447,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     }
     final declared = await tools.declarations();
     final model = this.model;
-    Future<LiveSession> open({required bool plain}) async {
+    Future<LiveSession> open(int less) async {
       final events = LiveEvents();
       final s = _newSession(events);
       events
@@ -402,7 +458,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         ..turnComplete = (() => _turnComplete(s))
         ..tools = ((calls) => _tools(s, calls))
         ..usage = ((u) => _turn = LiveCost.of(u))
-        ..goingAway = (() => unawaited(_renew()))
+        ..toolsCancelled = _given.addAll
+        ..goingAway = (() => _renewLater(s))
         ..closed = ((why) => _closed(s, why));
       await s.connect(
         key: key,
@@ -418,30 +475,38 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         eager: eager,
         language: Dil.en ? 'en-US' : 'tr-TR',
         words: [YankiName.current, 'LifeOS', 'Folio', 'UYAP', 'UETS'],
-        plain: plain,
+        plain: less > 1,
+        compress: less < 1,
       );
       return s;
     }
 
-    if (_plain.contains(model)) return open(plain: true);
-    try {
-      return await open(plain: false);
-    } on LiveFailure catch (e) {
-      // 1007: something in the setup this model does not take. The language
-      // and the words are helps; without them it still talks.
-      if (e.code != 1007) rethrow;
-      final s = await open(plain: true);
-      _plain.add(model);
-      return s;
+    // 1007: something in the setup this model does not take. They are all
+    // helps; without them it still talks.
+    for (var less = _less[model] ?? 0; ; less++) {
+      try {
+        final s = await open(less);
+        _less[model] = less;
+        return s;
+      } on LiveFailure catch (e) {
+        if (e.code != 1007 || less >= 2) rethrow;
+      }
     }
   }
 
   Future<void> _openSession() async {
     _set(LiveState.connecting);
     _renewing = true;
+    final stops = _stops;
     try {
-      _session = await _connect();
+      final opened = await _connect();
+      if (stops != _stops) {
+        await opened.close();
+        return;
+      }
+      _session = opened;
       _sameSession = 0;
+      _worked = false;
       _lastActivity = DateTime.now();
       for (final p in _waitingSound) {
         SpeakerGuard.instance.take(p, _session!.sendAudio);
@@ -491,13 +556,21 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       );
       return;
     }
-    // Live's own voice must not come back to it. A turn that waits for the
-    // person's yes has not ended ([_replying] holds): once its words have
-    // been heard, the microphone is the person's.
-    if (!headphones &&
-        (speaker.playing ||
-            (_replying && AjanApprovals.instance.asking == null))) {
-      return;
+    // Live's own voice must not come back to it; between its words, while
+    // its tools work, the microphone is the person's.
+    if (!headphones) {
+      final now = DateTime.now();
+      if (speaker.playing) {
+        _muted = true;
+        _echoUntil = now.add(_echo);
+        return;
+      }
+      if (now.isBefore(_echoUntil)) return;
+      if (_muted) {
+        // Speech held from before is not this speech's beginning.
+        _muted = false;
+        SpeakerGuard.instance.reset();
+      }
     }
     if (_renewing) {
       _buffer(pcm);
@@ -515,6 +588,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   void _fromLive(Uint8List pcm) {
     _replying = true;
+    _owed = null;
+    _renewSoon?.cancel();
     speaker.write(pcm);
     _lastActivity = DateTime.now();
   }
@@ -531,6 +606,7 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   void _heard(String text) {
     final now = _lastActivity = DateTime.now();
+    _renewSoon?.cancel();
     final ask = AjanApprovals.instance.asking;
     // Begun after the ask, not the end of a sentence already being said.
     final fresh =
@@ -549,7 +625,10 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     if (_heardAsk != null) {
       _answered?.cancel();
       _answered = Timer(_answerQuiet, () {
-        AjanApprovals.instance.heard(l.text, _heardAsk);
+        if (AjanApprovals.instance.heard(l.text, _heardAsk)) {
+          _heardLine = null;
+          _heardAsk = null;
+        }
       });
     }
     if (!_replying) _set(LiveState.thinking);
@@ -576,9 +655,14 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
   void _endTurn() {
     _replying = false;
     speaker.finish();
-    _heardLine?.text = _heardLine!.text.trim();
     _saidLine?.text = _saidLine!.text.trim();
-    _heardLine = _saidLine = null;
+    _saidLine = null;
+    // The person's first syllable ends the turn an ask waits in; the rest
+    // of their "evet" is still being written down.
+    final ask = _heardAsk;
+    if (ask != null && identical(ask, AjanApprovals.instance.asking)) return;
+    _heardLine?.text = _heardLine!.text.trim();
+    _heardLine = null;
     _heardAsk = null;
     _answered?.cancel();
     _answered = null;
@@ -602,6 +686,10 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
     _endTurn();
     notifyListeners();
     if (!identical(s, _session)) return;
+    _reopened = 0;
+    // A turn ended with its tools still at work is not the answer's end.
+    if (_working.any || s.inProgress) return;
+    if (_worked) return _renewLater(s);
     if (++_sameSession >= _mostSameSession) {
       lines.add(
         LiveLine(
@@ -612,7 +700,19 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       unawaited(stop());
       return;
     }
-    if (!_working.any) unawaited(_renew());
+    unawaited(_renew());
+  }
+
+  /// [_renew], once Live has had time to go on: it takes up a tool's
+  /// answer in a turn of its own, which a session closed at once lost, and
+  /// the work on the computer stopped halfway without a word.
+  void _renewLater(LiveSession s) {
+    _renewSoon?.cancel();
+    _renewSoon = Timer(_takesUp, () {
+      if (!identical(s, _session)) return;
+      if (_working.any || s.inProgress || _replying) return _renewLater(s);
+      unawaited(_renew());
+    });
   }
 
   /// The next question's session, opened while this answer is heard.
@@ -636,6 +736,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       }
       _session = fresh;
       _sameSession = 0;
+      _worked = false;
+      _owed = null;
       for (final p in _waitingSound) {
         SpeakerGuard.instance.take(p, fresh.sendAudio);
       }
@@ -656,9 +758,43 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
 
   void _closed(LiveSession s, String why) {
     if (!identical(s, _session)) return;
+    final busy = _busy;
     _session = null;
     _endTurn();
+    _renewSoon?.cancel();
+    // Cut in the middle of the work: another session goes on with it, and
+    // is told what the tools still at work find ([_tell]).
+    if (busy && _reopened++ < 2) {
+      final stops = _stops;
+      unawaited(
+        _openSession().then(
+          (_) {
+            final now = _session;
+            if (stops != _stops || now == null) return;
+            now.sendText(
+              '(Yankı’nın notu, kullanıcının sözü değil) Bağlantı kesildi ve '
+              'yenilendi. Son istek bitmediyse kaldığı yerden sürdür; yapılmış '
+              'bir adımı yineleme, ekranda çalışıyorsan önce ekrana bak.',
+            );
+            _owed = DateTime.now();
+            for (final tell in _untold.toList()) {
+              tell(now);
+            }
+            _untold.clear();
+          },
+          onError: (Object _) {
+            if (stops == _stops) _over(why);
+          },
+        ),
+      );
+      return;
+    }
+    _over(why);
+  }
+
+  void _over(String why) {
     _working.reset();
+    _forget();
     if (_handsFree) {
       _gate?.reset();
       _set(LiveState.waiting);
@@ -675,32 +811,75 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
           orElse: () => LiveLine('avukat', ''),
         )
         .text;
+    _worked = true;
+    _owed = null;
+    _renewSoon?.cancel();
     for (final c in calls) {
       final generation = _working.begin();
+      final stops = _stops;
       steps.add(c.name);
       _set(LiveState.working);
-      tools
-          .call(c.name, c.args, question: question)
-          .then((r) => r, onError: (Object e) => {'hata': '$e'})
+      // Asked for again after the person spoke over it ("evet" to an SMS):
+      // the one still at work is waited for, never done twice.
+      final same = '${c.name} ${jsonEncode(c.args)}';
+      final before = _still[same];
+      final again =
+          before != null &&
+          (_given.contains(before.id) || !identical(before.session, s));
+      if (again) before.taken = true;
+      final work = _still[same] = _Work(
+        c.id,
+        s,
+        again
+            ? before.done
+            : tools
+                  .call(c.name, c.args, question: question)
+                  .then((r) => r, onError: (Object e) => {'hata': '$e'}),
+      );
+      work.done
           .then((response) {
             _lastActivity = DateTime.now();
+            if (work.taken || stops != _stops) return;
             final images = tools.takeImages();
-            if (identical(_session, s) && s.open) {
-              // The picture first: the answer tells the model to look at it.
-              for (final url in images) {
-                final m = RegExp(r'^data:([^;]+);base64,').firstMatch(url);
-                if (m != null) s.sendImage(url.substring(m.end), m[1]!);
-              }
-              s.answerTools([
-                {'id': c.id, 'name': c.name, 'response': response},
-              ]);
+            final now = _session;
+            if (now == null) {
+              return _untold.add((s) => _tell(s, c, response));
             }
+            if (!now.open) return;
+            if (!identical(now, s) || _given.contains(c.id)) {
+              return _tell(now, c, response);
+            }
+            // The picture first: the answer tells the model to look at it.
+            for (final url in images) {
+              final m = RegExp(r'^data:([^;]+);base64,').firstMatch(url);
+              if (m != null) s.sendImage(url.substring(m.end), m[1]!);
+            }
+            s.answerTools([
+              {'id': c.id, 'name': c.name, 'response': response},
+            ]);
+            _owed = DateTime.now();
           })
           .whenComplete(() {
+            if (identical(_still[same], work)) _still.remove(same);
             _working.end(generation);
             notifyListeners();
           });
     }
+  }
+
+  /// What a call Live no longer waits for has found: it was given up when
+  /// the person spoke, or its session is gone. A step on the screen is not
+  /// told of: Live looks again.
+  void _tell(LiveSession s, LiveToolCall c, Map<String, Object?> response) {
+    if (AjanToolHost.worksOnDesktop(c.name)) return;
+    final found = jsonEncode(response);
+    s.sendText(
+      '(Yankı’nın notu, kullanıcının sözü değil) Araya söz girince beklemeyi '
+      'bıraktığın ${c.name} işi bitti; yeniden çağırma. Sonucu: '
+      '${found.length > 4000 ? '${found.substring(0, 4000)}…' : found} '
+      'Kullanıcı vazgeçmediyse kısaca söyle.',
+    );
+    _owed = DateTime.now();
   }
 
   /// Four times a second: the state shown, and quiet that ends the session.
@@ -714,6 +893,8 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
         ? LiveState.speaking
         : _state == LiveState.thinking &&
               now.difference(_lastActivity).inSeconds < 8
+        ? LiveState.thinking
+        : _busy
         ? LiveState.thinking
         : LiveState.listening;
     _set(s);
@@ -735,4 +916,13 @@ class LiveConversation extends ChangeNotifier implements AjanVoice {
       unawaited(stop());
     }
   }
+}
+
+/// One call at work, and whether a later call of the same took it over.
+class _Work {
+  _Work(this.id, this.session, this.done);
+  final String id;
+  final LiveSession session;
+  final Future<Map<String, Object?>> done;
+  bool taken = false;
 }

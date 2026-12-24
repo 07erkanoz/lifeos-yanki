@@ -64,6 +64,7 @@ class _Live extends LiveSession {
     String language = '',
     List<String> words = const [],
     bool plain = false,
+    bool compress = true,
   }) async {
     log.add((model, language, plain));
     if (refuse && !plain) throw const LiveFailure('invalid', code: 1007);
@@ -432,7 +433,9 @@ void main() {
         prepare: () async {},
       );
       await voice.send('merhaba');
-      expect(log.take(2), [
+      // Whole, without the compression, then without the language.
+      expect(log.take(3), [
+        (LiveSession.standard, 'tr-TR', false),
         (LiveSession.standard, 'tr-TR', false),
         (LiveSession.standard, 'tr-TR', true),
       ]);

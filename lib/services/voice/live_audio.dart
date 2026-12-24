@@ -63,6 +63,14 @@ class LiveSpeaker {
   AudioSource? _source;
   SoundHandle? _handle;
   bool _ended = false;
+
+  /// When what was written will have been heard, and what closes the
+  /// stream then.
+  DateTime _heardBy = DateTime(0);
+  Timer? _closing;
+
+  /// A pause this long in the sound is its end.
+  static const _gap = Duration(milliseconds: 150);
   final level = ValueNotifier<double>(0);
 
   static Future<void> prepare() async {
@@ -70,6 +78,10 @@ class LiveSpeaker {
     if (!soloud.isInitialized) await soloud.init(channels: Channels.mono);
   }
 
+  /// Whether a voice comes from the loudspeaker now. An open stream counts
+  /// as playing to SoLoud though it has run dry, so it is closed once heard
+  /// ([_close]): "bakıyorum" before a tool kept the microphone shut for as
+  /// long as the tools worked, and a spoken "evet" unheard (24.12.2026).
   bool get playing {
     final h = _handle;
     return h != null && SoLoud.instance.getIsValidVoiceHandle(h);
@@ -93,10 +105,22 @@ class LiveSpeaker {
     }
     soloud.addAudioDataStream(_source!, pcm);
     level.value = pcmLevel(pcm);
+    final now = DateTime.now();
+    if (_heardBy.isBefore(now)) _heardBy = now;
+    _heardBy = _heardBy.add(
+      Duration(
+        microseconds: pcm.length ~/ 2 * 1000000 ~/ LiveSession.outputRate,
+      ),
+    );
+    _closing?.cancel();
+    _closing = Timer(_heardBy.difference(now) + _gap, _close);
   }
 
-  /// The turn is over: what is left plays out, then the stream closes.
-  void finish() {
+  /// The turn is over. Its stream closes by itself once heard; the next
+  /// turn, begun before that, goes on in it rather than over it.
+  void finish() => level.value = 0;
+
+  void _close() {
     final s = _source;
     if (s != null && !_ended) {
       try {
@@ -110,6 +134,8 @@ class LiveSpeaker {
   /// Spoken over: quiet at once.
   Future<void> clear() async {
     final h = _handle, s = _source;
+    _closing?.cancel();
+    _heardBy = DateTime(0);
     _handle = null;
     _source = null;
     _ended = false;

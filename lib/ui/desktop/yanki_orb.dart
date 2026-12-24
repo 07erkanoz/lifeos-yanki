@@ -188,7 +188,8 @@ class _YankiOrbState extends State<YankiOrb>
 
   @override
   void dispose() {
-    unawaited(GlobalShortcut.touchable(null));
+    // The mouse is given back by what comes next (main.dart): told from
+    // here, it could arrive after a new orb's own area.
     ajan.removeListener(_changed);
     Dil.current.removeListener(_changed);
     KwinPlacement.corner.removeListener(_changed);

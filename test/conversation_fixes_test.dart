@@ -74,6 +74,7 @@ class _Session extends LiveSession {
     String language = '',
     List<String> words = const [],
     bool plain = false,
+    bool compress = true,
   }) async {}
   @override
   void sendAudio(Uint8List pcm) => sent++;
@@ -350,6 +351,9 @@ void main() {
         mic.take(Uint8List(320));
         expect(session.sent, 0, reason: 'its own voice does not come back');
         speaker.sounding = false;
+        mic.take(Uint8List(320));
+        expect(session.sent, 0, reason: 'nor its echo in the room');
+        await Future<void>.delayed(const Duration(milliseconds: 300));
         mic.take(Uint8List(320));
         expect(session.sent, 1);
       },

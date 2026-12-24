@@ -59,8 +59,16 @@ class LiveSession {
 
   bool get open => _ws != null && !_closed;
 
+  /// The last turn told of its end while the model still works behind it
+  /// (Extended Thinking); not believed for longer than three minutes.
+  bool get inProgress =>
+      _progress != null &&
+      DateTime.now().difference(_progress!) < const Duration(minutes: 3);
+  DateTime? _progress;
+
   /// The setup message, apart for the tests. [plain]: without what a model
-  /// may not know (the language, words to listen for).
+  /// may not know (the language, words to listen for). [compress]: old
+  /// turns are let go of rather than the session ended for its length.
   static Map<String, Object?> setup({
     required String instruction,
     required List<Map<String, Object?>> tools,
@@ -72,6 +80,7 @@ class LiveSession {
     String language = '',
     List<String> words = const [],
     bool plain = false,
+    bool compress = true,
   }) => {
     'setup': {
       'model': 'models/$model',
@@ -118,6 +127,10 @@ class LiveSession {
         if (words.isNotEmpty && !plain) 'customVocabulary': words,
       },
       'outputAudioTranscription': <String, Object?>{},
+      // Without it a session that was sent pictures ends after two minutes
+      // (Google's list of limits, 24.12.2026): work on the screen was cut.
+      if (compress && !plain)
+        'contextWindowCompression': {'slidingWindow': <String, Object?>{}},
     },
   };
 
@@ -133,6 +146,7 @@ class LiveSession {
     String language = '',
     List<String> words = const [],
     bool plain = false,
+    bool compress = true,
   }) async {
     const patience = Duration(seconds: 20);
     final connecting = _connect(address, {'x-goog-api-key': key});
@@ -167,6 +181,7 @@ class LiveSession {
         language: language,
         words: words,
         plain: plain,
+        compress: compress,
       ),
     );
     try {
@@ -264,6 +279,10 @@ class LiveSession {
     final said = content['outputTranscription'];
     if (said is Map && '${said['text'] ?? ''}'.isNotEmpty) {
       events.said?.call('${said['text']}');
+    }
+    final status = content['interactionStatus'];
+    if (status != null) {
+      _progress = '$status'.endsWith('IN_PROGRESS') ? DateTime.now() : null;
     }
     if (content['interrupted'] == true) events.interrupted?.call();
     if (content['turnComplete'] == true) events.turnComplete?.call();
